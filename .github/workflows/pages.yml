@@ -137,8 +137,9 @@ jobs:
 
       - name: Deploy Pages
         run: |
-          bunx wrangler pages deploy --config wrangler.pages.toml \
-            --project-name "$PAGES_PROJECT_NAME" --branch main
+          # Wrangler Pages 不支持 --config 自定义路径，必须落到当前目录的 wrangler.toml
+          cp wrangler.pages.toml wrangler.toml
+          bunx wrangler pages deploy --project-name "$PAGES_PROJECT_NAME" --branch main
 
       - name: Sync secrets (Pages)
         run: |
