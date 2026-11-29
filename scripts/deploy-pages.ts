@@ -1,0 +1,557 @@
+/**
+ * Cloudflare Pages 部署（含代码混淆）
+ *
+ * 与 Workers 版行为等价的结构：
+ *   - Pages 项目：dist/pages（静态资源 + 混淆后的 _worker.js），负责 fetch（页面 + /api + feed）
+ *   - 辅助 Worker：server/src/_cron.ts，负责 scheduled（定时任务）与 queue（队列消费）
+ *     Cloudflare Pages 不支持 Cron Triggers，也不支持 Queues consumer，必须外置到 Worker。
+ *
+ * 用法：
+ *   bun scripts/deploy-pages.ts                      # 构建 + 混淆 + 部署 Pages
+ *   bun scripts/deploy-pages.ts --with-cron          # 同时部署 cron/queue 辅助 Worker（功能完整等价）
+ *   bun scripts/deploy-pages.ts --no-deploy          # 只产出 dist/pages 与配置文件
+ *   bun scripts/deploy-pages.ts --skip-build         # 复用已有 dist/client、dist/server
+ *   bun scripts/deploy-pages.ts --server-obfuscate=full|light|off
+ *   bun scripts/deploy-pages.ts --client-obfuscate=off|light|full
+ */
+import { $ } from "bun";
+import { readdir, rm, mkdir, stat } from "node:fs/promises";
+import { join, relative } from "node:path";
+
+type ObfuscateLevel = "off" | "light" | "full";
+
+type Options = {
+  projectName: string;
+  cronWorkerName: string;
+  deploy: boolean;
+  withCron: boolean;
+  skipBuild: boolean;
+  configOnly: boolean;
+  serverObfuscate: ObfuscateLevel;
+  clientObfuscate: ObfuscateLevel;
+};
+
+// 与 Workers 版 wrangler.toml 保持完全一致，兼容性日期不同会造成运行时行为差异
+const COMPATIBILITY_DATE = "2025-03-21";
+const OBFUSCATOR = "javascript-obfuscator@4.1.1";
+const WORKER_SECRET_KEYS = [
+  "JWT_SECRET",
+  "ADMIN_USERNAME",
+  "ADMIN_PASSWORD",
+  "RIN_GITHUB_CLIENT_ID",
+  "RIN_GITHUB_CLIENT_SECRET",
+  "S3_ACCESS_KEY_ID",
+  "S3_SECRET_ACCESS_KEY",
+] as const;
+
+const LIGHT_FLAGS = [
+  "--compact", "true",
+  "--identifier-names-generator", "hexadecimal",
+  "--string-array", "false",
+  "--control-flow-flattening", "false",
+  "--dead-code-injection", "false",
+  "--self-defending", "false",
+  "--debug-protection", "false",
+  "--disable-console-output", "false",
+  "--rename-globals", "false",
+  "--source-map", "false",
+].join(" ");
+
+const FULL_FLAGS = [
+  "--compact", "true",
+  "--identifier-names-generator", "hexadecimal",
+  "--string-array", "true",
+  "--string-array-threshold", "0.75",
+  "--string-array-encoding", "base64",
+  "--string-array-rotate", "true",
+  "--string-array-shuffle", "true",
+  "--control-flow-flattening", "false",
+  "--dead-code-injection", "false",
+  "--self-defending", "false",
+  "--debug-protection", "false",
+  "--disable-console-output", "false",
+  // 顶层标识符重命名在部分运行时依赖 `fn.name` 的代码上会出错，功能优先，保持关闭。
+  "--rename-globals", "false",
+  "--source-map", "false",
+].join(" ");
+
+/** 与 strip-indent 等价的最小实现，避免脚本依赖 workspace 包 */
+function stripIndent(text: string): string {
+  const lines = text.replace(/^\n/, "").replace(/\s+$/, "").split("\n");
+  const indents = lines
+    .filter((line) => line.trim().length > 0)
+    .map((line) => (line.match(/^[\t ]*/)?.[0] ?? "").length);
+  const min = indents.length > 0 ? Math.min(...indents) : 0;
+  return lines.map((line) => line.slice(min)).join("\n");
+}
+
+function env(name: string, defaultValue?: string, required = false) {
+  const value = process.env[name] || defaultValue;
+  if (required && !value) {
+    throw new Error(`[pages] 环境变量 ${name} 未设置`);
+  }
+  return value ?? "";
+}
+
+function parseLevel(value: string, name: string): ObfuscateLevel {
+  if (value === "off" || value === "light" || value === "full") return value;
+  throw new Error(`[pages] ${name} 只接受 off / light / full，收到：${value}`);
+}
+
+function parseArgs(argv: string[]): Options {
+  const options: Options = {
+    projectName: env("PAGES_PROJECT_NAME", env("WORKER_NAME", "rin-server")),
+    cronWorkerName: env("CRON_WORKER_NAME", `${env("WORKER_NAME", "rin-server")}-cron`),
+    deploy: true,
+    withCron: false,
+    skipBuild: false,
+    configOnly: false,
+    serverObfuscate: "full",
+    clientObfuscate: "light",
+  };
+
+  for (const arg of argv) {
+    if (arg === "--no-deploy") options.deploy = false;
+    else if (arg === "--with-cron") options.withCron = true;
+    else if (arg === "--skip-build") options.skipBuild = true;
+    else if (arg === "--config-only") {
+      options.configOnly = true;
+      options.deploy = false;
+      options.skipBuild = true;
+    }
+    else if (arg.startsWith("--project=")) options.projectName = arg.slice("--project=".length);
+    else if (arg.startsWith("--cron-worker=")) options.cronWorkerName = arg.slice("--cron-worker=".length);
+    else if (arg.startsWith("--server-obfuscate=")) {
+      options.serverObfuscate = parseLevel(arg.slice("--server-obfuscate=".length), "--server-obfuscate");
+    } else if (arg.startsWith("--client-obfuscate=")) {
+      options.clientObfuscate = parseLevel(arg.slice("--client-obfuscate=".length), "--client-obfuscate");
+    } else {
+      throw new Error(`[pages] 未知参数：${arg}`);
+    }
+  }
+
+  return options;
+}
+
+async function copyDir(src: string, dest: string) {
+  await mkdir(dest, { recursive: true });
+  for (const entry of await readdir(src, { withFileTypes: true })) {
+    const from = join(src, entry.name);
+    const to = join(dest, entry.name);
+    if (entry.isDirectory()) await copyDir(from, to);
+    else if (entry.isFile()) await Bun.write(to, Bun.file(from));
+  }
+}
+
+async function walk(root: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) files.push(...(await walk(full)));
+    else if (entry.isFile()) files.push(full);
+  }
+  return files;
+}
+
+async function exists(path: string) {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertExists(path: string, label: string) {
+  if (!(await exists(path))) throw new Error(`[pages] 缺少${label}：${path}`);
+}
+
+/** 保证服务端 dry-run 打包时有可用的 wrangler.toml（已存在则绝不覆盖） */
+async function ensureDryRunConfig() {
+  if (await exists("wrangler.toml")) return;
+
+  await Bun.write(
+    "wrangler.toml",
+    `${stripIndent(`
+      #:schema node_modules/wrangler/config-schema.json
+      name = "${env("WORKER_NAME", "rin-server")}"
+      main = "server/src/_worker.ts"
+      compatibility_date = "${COMPATIBILITY_DATE}"
+
+      [assets]
+      directory = "./dist/client"
+      binding = "ASSETS"
+      run_worker_first = true
+      not_found_handling = "single-page-application"
+
+      [[d1_databases]]
+      binding = "DB"
+      database_name = "${env("DB_NAME", "rin")}"
+      database_id = "local"
+
+      [[queues.producers]]
+      binding = "TASK_QUEUE"
+      queue = "${env("TASK_QUEUE_NAME", `${env("WORKER_NAME", "rin-server")}-tasks`)}"
+    `)}\n`,
+  );
+  console.log("📝 未找到 wrangler.toml，已生成与 CI 一致的临时打包配置");
+}
+
+async function buildClient() {
+  console.log("🔨 构建前端 → dist/client");
+  // 复用根 package.json 里的官方脚本（bun --filter './client' build），保证与 CI 完全同一条链路
+  const result = await $`${process.execPath} run build:client`.quiet().nothrow();
+  if (result.exitCode !== 0) {
+    throw new Error(`[pages] 前端构建失败：\n${result.stdout.toString().trim()}\n${result.stderr.toString().trim()}`);
+  }
+  await assertExists("dist/client/index.html", "前端入口");
+}
+
+async function buildServer() {
+  await ensureDryRunConfig();
+  console.log("🔨 打包服务端 → dist/server");
+  await mkdir("dist/server", { recursive: true });
+  const result = await $`${process.execPath} x wrangler deploy --dry-run --outdir=dist/server`.quiet().nothrow();
+  if (result.exitCode !== 0) throw new Error(`[pages] 服务端打包失败：${result.stderr.toString().trim()}`);
+  await assertExists("dist/server/_worker.js", "服务端产物");
+}
+
+/** 静态资源 + 服务端 bundle 组装成 Pages 输出目录 */
+async function assemblePages(distPages: string) {
+  console.log(`🧱 组装 Pages 输出目录 → ${distPages}`);
+  await rm(distPages, { recursive: true, force: true });
+  await mkdir(distPages, { recursive: true });
+  await copyDir("dist/client", distPages);
+  await Bun.write(join(distPages, "_worker.js"), Bun.file("dist/server/_worker.js"));
+}
+
+/** 从 ESM 代码里提取导出名集合，用于校验混淆前后导出面一致 */
+function exportedNames(code: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of code.matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const part of (match[1] ?? "").split(",")) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (name) names.add(name);
+    }
+  }
+  if (/export\s+default/.test(code)) names.add("default");
+  return names;
+}
+
+async function obfuscateFile(file: string, level: ObfuscateLevel) {
+  if (level === "off") return;
+
+  const flags = level === "full" ? FULL_FLAGS : LIGHT_FLAGS;
+  const before = (await stat(file)).size;
+  const beforeCode = await Bun.file(file).text();
+  const beforeExports = exportedNames(beforeCode);
+  const temp = `${file}.obf.tmp`;
+
+  const result = await $`${process.execPath} x ${OBFUSCATOR} ${file} --output ${temp} ${flags}`.quiet().nothrow();
+  if (result.exitCode !== 0) {
+    await rm(temp, { force: true });
+    throw new Error(`[pages] 混淆失败 ${file}：\n${result.stderr.toString().trim()}`);
+  }
+
+  const code = await Bun.file(temp).text();
+
+  // 1) 语法必须仍然合法（ESM）
+  try {
+    new Bun.Transpiler({ loader: "js" }).transformSync(code);
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw new Error(`[pages] 混淆产物语法非法 ${file}：${String(error)}`);
+  }
+
+  // 2) 导出面必须与混淆前完全一致，否则 Pages/调用方会拿不到入口
+  const afterExports = exportedNames(code);
+  const missing = [...beforeExports].filter((name) => !afterExports.has(name));
+  if (missing.length > 0) {
+    await rm(temp, { force: true });
+    throw new Error(`[pages] 混淆产物丢失导出 ${missing.join(", ")}：${file}`);
+  }
+
+  await Bun.write(file, code);
+  await rm(temp, { force: true });
+
+  const raw = (await stat(file)).size;
+  const gzip = Bun.gzipSync(await Bun.file(file).arrayBuffer()).length;
+  console.log(
+    `🔒 混淆 ${relative(process.cwd(), file)}：${(before / 1024).toFixed(0)}KB → ${(raw / 1024).toFixed(0)}KB（gzip ${(gzip / 1024).toFixed(0)}KB，${level}）`,
+  );
+}
+
+async function obfuscatePages(distPages: string, options: Options) {
+  await obfuscateFile(join(distPages, "_worker.js"), options.serverObfuscate);
+  if (options.clientObfuscate === "off") return;
+
+  const scripts = (await walk(join(distPages, "assets"))).filter((file) => /\.(?:js|mjs)$/.test(file));
+  for (const file of scripts) {
+    await obfuscateFile(file, options.clientObfuscate);
+  }
+}
+
+function sharedVars(): Record<string, string> {
+  const r2BucketName = env("R2_BUCKET_NAME", "");
+  const accountId = env("CLOUDFLARE_ACCOUNT_ID", "");
+
+  return {
+    S3_FOLDER: env("S3_FOLDER", "images/"),
+    S3_CACHE_FOLDER: env("S3_CACHE_FOLDER", "cache/"),
+    S3_REGION: env("S3_REGION", "auto"),
+    S3_ENDPOINT: env("S3_ENDPOINT", r2BucketName && accountId ? `https://${accountId}.r2.cloudflarestorage.com` : ""),
+    S3_ACCESS_HOST: env("S3_ACCESS_HOST", r2BucketName && accountId ? `https://${r2BucketName}.${accountId}.r2.dev` : ""),
+    S3_BUCKET: env("S3_BUCKET", r2BucketName),
+    S3_FORCE_PATH_STYLE: env("S3_FORCE_PATH_STYLE", "false"),
+    WEBHOOK_URL: env("WEBHOOK_URL", ""),
+    RSS_TITLE: env("RSS_TITLE", ""),
+    RSS_DESCRIPTION: env("RSS_DESCRIPTION", ""),
+    CACHE_STORAGE_MODE: env("CACHE_STORAGE_MODE", "s3"),
+    NAME: env("NAME", "Rin"),
+    DESCRIPTION: env("DESCRIPTION", "A lightweight personal blogging system"),
+    AVATAR: env("AVATAR", ""),
+    PAGE_SIZE: env("PAGE_SIZE", "5"),
+    RSS_ENABLE: env("RSS_ENABLE", "false"),
+    FRONTEND_URL: env("FRONTEND_URL", ""),
+  };
+}
+
+function varsBlock(vars: Record<string, string>) {
+  // TOML 基本字符串用 JSON.stringify 生成，转义规则兼容
+  return Object.entries(vars).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join("\n");
+}
+
+/**
+ * @param withConsumer Pages 不支持 queues.consumer，只在 cron Worker 里声明
+ * @param withPlacement Pages 不支持 placement
+ */
+function bindingsBlock(
+  databaseId: string,
+  r2BucketName: string,
+  taskQueueName: string,
+  withConsumer: boolean,
+  withPlacement: boolean,
+) {
+  const blocks: string[] = [];
+
+  if (databaseId) {
+    blocks.push(stripIndent(`
+      [[d1_databases]]
+      binding = "DB"
+      database_name = "${env("DB_NAME", "rin")}"
+      database_id = "${databaseId}"
+    `));
+  }
+
+  // Workers AI 需要账户已开通，默认不挂载，避免部署阶段报错
+  if (env("ENABLE_AI_BINDING", "false") === "true") {
+    blocks.push(stripIndent(`
+      [ai]
+      binding = "AI"
+    `));
+  }
+
+  if (withConsumer) {
+    blocks.push(stripIndent(`
+      [[queues.producers]]
+      binding = "TASK_QUEUE"
+      queue = "${taskQueueName}"
+
+      [[queues.consumers]]
+      queue = "${taskQueueName}"
+      max_batch_size = 1
+      max_batch_timeout = 5
+    `));
+  } else {
+    blocks.push(stripIndent(`
+      [[queues.producers]]
+      binding = "TASK_QUEUE"
+      queue = "${taskQueueName}"
+    `));
+  }
+
+  if (r2BucketName) {
+    blocks.push(stripIndent(`
+      [[r2_buckets]]
+      binding = "R2_BUCKET"
+      bucket_name = "${r2BucketName}"
+    `));
+  }
+
+  if (withPlacement) {
+    blocks.push(stripIndent(`
+      [placement]
+      mode = "smart"
+    `));
+  }
+
+  return blocks.join("\n\n");
+}
+
+async function writePagesConfig(options: Options, databaseId: string, r2BucketName: string, taskQueueName: string) {
+  const content = stripIndent(`
+    #:schema node_modules/wrangler/config-schema.json
+    # 由 scripts/deploy-pages.ts 生成：仅供 Cloudflare Pages 项目使用
+    name = "${options.projectName}"
+    pages_build_output_dir = "./dist/pages"
+    compatibility_date = "${COMPATIBILITY_DATE}"
+
+    [vars]
+    ${varsBlock(sharedVars())}
+
+    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, false, false)}
+  `);
+
+  await Bun.write("wrangler.pages.toml", `${content}\n`);
+  console.log("📝 已生成 wrangler.pages.toml");
+}
+
+async function writeCronConfig(options: Options, databaseId: string, r2BucketName: string, taskQueueName: string) {
+  const content = stripIndent(`
+    #:schema node_modules/wrangler/config-schema.json
+    # 由 scripts/deploy-pages.ts 生成：承担 Pages 不支持的 cron 与 queue consumer
+    name = "${options.cronWorkerName}"
+    main = "server/src/_cron.ts"
+    compatibility_date = "${COMPATIBILITY_DATE}"
+
+    [triggers]
+    crons = ["*/20 * * * *"]
+
+    [vars]
+    ${varsBlock(sharedVars())}
+
+    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, true, true)}
+  `);
+
+  await Bun.write("wrangler.cron.toml", `${content}\n`);
+  console.log("📝 已生成 wrangler.cron.toml");
+}
+
+async function resolveDatabaseId() {
+  const preset = env("D1_DATABASE_ID", "");
+  if (preset) return preset;
+
+  const dbName = env("DB_NAME", "rin");
+  const listed = await $`${process.execPath} x wrangler d1 list --json`.quiet().nothrow();
+  if (listed.exitCode !== 0) {
+    console.warn("⚠️ 无法列举 D1（缺少 CLOUDFLARE_API_TOKEN？），配置里不会写入 D1 binding");
+    return "";
+  }
+
+  try {
+    const databases = JSON.parse(listed.stdout.toString()) as Array<{ name: string; uuid: string }>;
+    const hit = databases.find((item) => item.name === dbName);
+    if (!hit) {
+      console.warn(`⚠️ 未找到名为 ${dbName} 的 D1 数据库，配置里不会写入 D1 binding`);
+      return "";
+    }
+    return hit.uuid;
+  } catch {
+    return "";
+  }
+}
+
+function collectSecrets() {
+  const secrets: Record<string, string> = {};
+  for (const key of WORKER_SECRET_KEYS) {
+    const value = process.env[key];
+    if (value && value.length > 0) secrets[key] = value;
+  }
+  return secrets;
+}
+
+async function syncSecrets(target: "pages" | "worker", projectNameOrConfig: string) {
+  const secrets = collectSecrets();
+  const keys = Object.keys(secrets);
+  if (keys.length === 0) {
+    console.log("ℹ️ 未提供 secrets（JWT_SECRET / ADMIN_* / RIN_GITHUB_* / S3_*），跳过同步");
+    return;
+  }
+
+  const tempFile = ".wrangler-pages-secrets.json";
+  await Bun.write(tempFile, JSON.stringify(secrets, null, 2));
+  try {
+    const result =
+      target === "pages"
+        ? await $`${process.execPath} x wrangler pages secret bulk ${tempFile} --project-name ${projectNameOrConfig}`.quiet().nothrow()
+        : await $`${process.execPath} x wrangler secret bulk ${tempFile} --config ${projectNameOrConfig}`.quiet().nothrow();
+
+    if (result.exitCode === 0) {
+      console.log(`✅ 已同步 ${keys.length} 个 secret`);
+    } else {
+      console.warn(`⚠️ secret 同步失败：${result.stderr.toString().trim().split("\n")[0]}`);
+    }
+  } finally {
+    await rm(tempFile, { force: true });
+  }
+}
+
+async function deployPages(options: Options) {
+  console.log(`🚀 部署 Pages 项目 ${options.projectName}`);
+  await $`${process.execPath} x wrangler pages project create ${options.projectName} --production-branch main`.quiet().nothrow();
+
+  // 必须带 --config：Pages 项目的 D1 / R2 / Queue producers / vars 全部来自该配置文件
+  const result = await $`${process.execPath} x wrangler pages deploy --config wrangler.pages.toml --project-name ${options.projectName} --branch main`.nothrow();
+  if (result.exitCode !== 0) throw new Error(`[pages] Pages 部署失败：${result.stderr.toString().trim()}`);
+  await syncSecrets("pages", options.projectName);
+}
+
+async function deployCron(options: Options) {
+  console.log(`🚀 部署 cron/queue 辅助 Worker ${options.cronWorkerName}`);
+  const result = await $`${process.execPath} x wrangler deploy --config wrangler.cron.toml`.nothrow();
+  if (result.exitCode !== 0) throw new Error(`[pages] cron Worker 部署失败：${result.stderr.toString().trim()}`);
+  await syncSecrets("worker", "wrangler.cron.toml");
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const workerName = env("WORKER_NAME", "rin-server");
+  const taskQueueName = env("TASK_QUEUE_NAME", env("AI_SUMMARY_QUEUE_NAME", `${workerName}-tasks`));
+  const r2BucketName = env("R2_BUCKET_NAME", "");
+
+  if (options.configOnly) {
+    // 仅供 CI 部署阶段在目标账号上重新生成 wrangler 配置（如 D1 id 与本账号一致）
+    const id = await resolveDatabaseId();
+    await writePagesConfig(options, id, r2BucketName, taskQueueName);
+    await writeCronConfig(options, id, r2BucketName, taskQueueName);
+    return;
+  }
+
+  if (!options.skipBuild) {
+    await buildClient();
+    await buildServer();
+  }
+
+  await assemblePages("dist/pages");
+  await obfuscatePages("dist/pages", options);
+
+  const databaseId = await resolveDatabaseId();
+  await writePagesConfig(options, databaseId, r2BucketName, taskQueueName);
+  await writeCronConfig(options, databaseId, r2BucketName, taskQueueName);
+
+  const files = await walk("dist/pages");
+  const sizes = await Promise.all(files.map(async (file) => (await stat(file)).size));
+  const totalBytes = sizes.reduce((sum, size) => sum + size, 0);
+  const workerRaw = (await stat("dist/pages/_worker.js")).size;
+  const workerGzip = Bun.gzipSync(await Bun.file("dist/pages/_worker.js").arrayBuffer()).length;
+
+  console.log(
+    `📦 dist/pages：${files.length} 个文件，共 ${(totalBytes / 1024 / 1024).toFixed(2)}MB，_worker.js ${(workerRaw / 1024).toFixed(0)}KB（gzip ${(workerGzip / 1024).toFixed(0)}KB）`,
+  );
+  if (workerGzip > 1024 * 1024) {
+    console.warn(
+      "⚠️ _worker.js gzip 后超过 1MB，Cloudflare 可能拒绝部署；建议改用 --server-obfuscate=light，或升级到付费计划",
+    );
+  }
+
+  if (!options.deploy) {
+    console.log("ℹ️ --no-deploy：已产出 dist/pages、wrangler.pages.toml、wrangler.cron.toml");
+    return;
+  }
+
+  await deployPages(options);
+  if (options.withCron) await deployCron(options);
+  else console.log("ℹ️ 未指定 --with-cron：定时任务与 AI 摘要队列不会被消费");
+}
+
+await main();

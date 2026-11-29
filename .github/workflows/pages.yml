@@ -1,0 +1,166 @@
+name: Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: '构建后直接部署到 Cloudflare Pages（需要 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID）'
+        required: false
+        default: false
+        type: boolean
+      server_obfuscate:
+        description: '服务端混淆强度'
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - light
+          - off
+      client_obfuscate:
+        description: '前端混淆强度（full 会明显增大首屏 JS）'
+        required: false
+        default: light
+        type: choice
+        options:
+          - light
+          - full
+          - off
+      with_cron:
+        description: '同时部署 cron/queue 辅助 Worker（定时任务与 AI 摘要队列需要）'
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-pages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.13
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build client
+        run: bun run build:client
+
+      - name: Setup Wrangler (dry-run config)
+        uses: ./.github/actions/setup-wrangler
+        with:
+          mode: 'dry-run'
+
+      - name: Build server bundle
+        run: |
+          mkdir -p ./dist/server
+          bunx wrangler deploy --dry-run --outdir=dist/server
+
+      - name: Assemble + obfuscate Pages bundle
+        env:
+          SERVER_OBFUSCATE: ${{ github.event.inputs.server_obfuscate || 'full' }}
+          CLIENT_OBFUSCATE: ${{ github.event.inputs.client_obfuscate || 'light' }}
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID || '00000000-0000-0000-0000-000000000000' }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          TASK_QUEUE_NAME: ${{ vars.TASK_QUEUE_NAME || 'rin-server-tasks' }}
+        run: |
+          bun scripts/deploy-pages.ts --no-deploy --skip-build \
+            --server-obfuscate="$SERVER_OBFUSCATE" \
+            --client-obfuscate="$CLIENT_OBFUSCATE"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: |
+            ./dist/pages
+            ./wrangler.pages.toml
+            ./wrangler.cron.toml
+            ./scripts/deploy-pages.ts
+          retention-days: 7
+
+  deploy-pages:
+    needs: build-pages
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      PAGES_PROJECT_NAME: ${{ vars.PAGES_PROJECT_NAME || 'rin-pages' }}
+      D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+      R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+      TASK_QUEUE_NAME: ${{ vars.TASK_QUEUE_NAME || 'rin-server-tasks' }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      RIN_GITHUB_CLIENT_ID: ${{ secrets.RIN_GITHUB_CLIENT_ID }}
+      RIN_GITHUB_CLIENT_SECRET: ${{ secrets.RIN_GITHUB_CLIENT_SECRET }}
+      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.13
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Download Pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: ./pages-bundle
+
+      - name: Generate wrangler configs for this account
+        run: |
+          bun scripts/deploy-pages.ts --config-only
+          mkdir -p dist
+          cp -r ./pages-bundle/dist/pages ./dist/pages
+
+      - name: Ensure Pages project exists
+        run: bunx wrangler pages project create "$PAGES_PROJECT_NAME" --production-branch main || true
+
+      - name: Deploy Pages
+        run: |
+          bunx wrangler pages deploy --config wrangler.pages.toml \
+            --project-name "$PAGES_PROJECT_NAME" --branch main
+
+      - name: Sync secrets (Pages)
+        run: |
+          python3 - <<'PY'
+          import json, os
+          keys = ["JWT_SECRET","ADMIN_USERNAME","ADMIN_PASSWORD","RIN_GITHUB_CLIENT_ID",
+                  "RIN_GITHUB_CLIENT_SECRET","S3_ACCESS_KEY_ID","S3_SECRET_ACCESS_KEY"]
+          data = {k: os.environ[k] for k in keys if os.environ.get(k)}
+          json.dump(data, open(".pages-secrets.json", "w"))
+          print(f"collected {len(data)} secrets")
+          PY
+          if [ "$(python3 -c 'import json;print(len(json.load(open(".pages-secrets.json"))))')" != "0" ]; then
+            bunx wrangler pages secret bulk .pages-secrets.json --project-name "$PAGES_PROJECT_NAME"
+          fi
+
+      - name: Deploy cron/queue worker
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        run: bunx wrangler deploy --config wrangler.cron.toml
+
+      - name: Sync secrets (cron worker)
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        run: |
+          if [ "$(python3 -c 'import json;print(len(json.load(open(".pages-secrets.json"))))')" != "0" ]; then
+            bunx wrangler secret bulk .pages-secrets.json --config wrangler.cron.toml
+          fi
