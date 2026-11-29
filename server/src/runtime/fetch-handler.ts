@@ -148,6 +148,24 @@ export async function handleFetch(
     return getApp().fetch(rewriteApiRequest(request), env, executionContext);
   }
 
+  // 浏览器在页面未声明图标时会自动请求 /favicon.ico：先交给静态资源，
+  // 没有再退到构建产物里的 favicon.png，避免落到应用侧的自动生成逻辑
+  // （存储未配置时那里会抛 Invalid URL string，把 500 打进控制台）。
+  if (pathname === "/favicon.ico") {
+    const asset = await tryServeAsset(request, env);
+    if (asset) {
+      return withAssetCacheHeaders(asset, pathname);
+    }
+
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: new URL("/favicon.png", url.origin).toString(),
+        "cache-control": "no-store",
+      },
+    });
+  }
+
   if (isAppPublicRoute(pathname)) {
     return getApp().fetch(request, env, executionContext);
   }
@@ -175,7 +193,9 @@ export async function handleFetch(
     return notFoundResponse();
   }
 
-  if (!isNavigationRequest(request)) {
+  // 根路径不存在「资源还是页面」的歧义，缺 Accept 头的探测请求（curl / 监控 / 预取）
+  // 也应当拿到 SPA 入口，否则站点首页会莫名 404。
+  if (!isNavigationRequest(request) && pathname !== "/") {
     return notFoundResponse();
   }
 
