@@ -16,7 +16,7 @@
  */
 import { $ } from "bun";
 import { readdir, rm, mkdir, stat } from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 
 type ObfuscateLevel = "off" | "light" | "full";
 
@@ -246,12 +246,13 @@ async function obfuscateFile(file: string, level: ObfuscateLevel) {
   const beforeCode = await Bun.file(file).text();
   const beforeExports = exportedNames(beforeCode);
 
-  // javascript-obfuscator CLI 的 --output 在部分版本中被当作目录处理，产物会落进该目录，
-  // 之后按文件读回就变成 EISDIR。这里不传 --output，改用默认命名 <input>-obfuscated.js 再读回。
-  const workDir = join(dirname(file), `.obf-${basename(file)}.tmp`);
+  // CLI 默认输出路径是把输入路径按 "." 切段、给第一段加 -obfuscated 后缀再拼回，
+  // 所以输入路径里除了末尾扩展名外不能再有点号，否则产物路径会被拼错。
+  // 同时不传 --output（部分版本会把它当目录，读回时报 EISDIR）。
+  const workDir = join(dirname(file), "obf_tmp");
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
-  const input = join(workDir, "input.js");
+  const input = join(workDir, "entry_js.js");
   await Bun.write(input, beforeCode);
 
   try {
