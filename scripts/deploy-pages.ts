@@ -508,7 +508,9 @@ async function deployPages(options: Options) {
   await $`${process.execPath} x wrangler pages project create ${options.projectName} --production-branch main`.quiet().nothrow();
 
   // 必须带 --config：Pages 项目的 D1 / R2 / Queue producers / vars 全部来自该配置文件
-  const result = await $`${process.execPath} x wrangler pages deploy --config wrangler.pages.toml --project-name ${options.projectName} --branch main`.nothrow();
+  // Wrangler Pages 只认当前目录的 wrangler.toml / wrangler.jsonc，不支持 --config 自定义路径
+  await $`cp wrangler.pages.toml wrangler.toml`.quiet().nothrow();
+  const result = await $`${process.execPath} x wrangler pages deploy --project-name ${options.projectName} --branch main`.nothrow();
   if (result.exitCode !== 0) throw new Error(`[pages] Pages 部署失败：${result.stderr.toString().trim()}`);
   await syncSecrets("pages", options.projectName);
 }
