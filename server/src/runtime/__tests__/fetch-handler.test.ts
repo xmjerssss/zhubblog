@@ -146,18 +146,40 @@ describe("handleFetch", () => {
     expect(await response.text()).toContain("doctype");
   });
 
-  it("redirects to the bundled favicon when /favicon.ico is missing", async () => {
+  it("redirects to the bundled favicon when Pages serves the SPA shell for /favicon.ico", async () => {
     const { handleFetch } = await import("../fetch-handler");
 
     const response = await handleFetch(new Request("http://localhost/favicon.ico"), {
       ASSETS: {
-        fetch: async () => new Response("missing", { status: 404 }),
+        // Pages 的 SPA 回退：路径不存在也回 200 + index.html
+        fetch: async () =>
+          new Response("<!doctype html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
       },
     } as unknown as Env);
 
-    // 构建产物里只有 favicon.png：不要让请求落到应用侧的 favicon 生成逻辑
+    // 构建产物里只有 favicon.png：不要让 HTML 冒充图标
     expect(response.status).toBe(302);
     expect(new URL(response.headers.get("location") ?? "").pathname).toBe("/favicon.png");
+  });
+
+  it("treats an SPA-fallback HTML response as a missing script asset", async () => {
+    const { handleFetch } = await import("../fetch-handler");
+
+    const response = await handleFetch(new Request("http://localhost/assets/gone-abc123.js"), {
+      ASSETS: {
+        fetch: async () =>
+          new Response("<!doctype html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      },
+    } as unknown as Env);
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).not.toContain("doctype");
   });
 
   it("marks hashed assets as long-lived immutable", async () => {
