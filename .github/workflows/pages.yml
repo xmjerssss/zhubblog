@@ -98,6 +98,7 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       PAGES_PROJECT_NAME: ${{ vars.PAGES_PROJECT_NAME || 'rin-pages' }}
+      CRON_WORKER_NAME: ${{ vars.CRON_WORKER_NAME || 'rin-server-cron' }}
       D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
       R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
       TASK_QUEUE_NAME: ${{ vars.TASK_QUEUE_NAME || 'rin-server-tasks' }}
@@ -157,10 +158,17 @@ jobs:
 
       - name: Deploy cron/queue worker
         if: ${{ github.event.inputs.with_cron == 'true' }}
-        # queue consumer 若已被既有 Worker 占用（code 11004），不影响 cron 部署，
-        # 因此不阻断后续 secret 同步；迁移完成后可移除 continue-on-error。
-        continue-on-error: true
+        # 队列已有消费者时，上一步生成的 wrangler.cron.toml 只保留 producer，
+        # 因此这里不再需要 continue-on-error：部署失败就应当暴露出来。
         run: bunx wrangler deploy --config wrangler.cron.toml
+
+      - name: Verify cron triggers
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        run: |
+          # Pages 不支持 Cron Triggers，定时任务全在辅助 Worker 上，必须回读确认
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$CRON_WORKER_NAME/schedules" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("result") or {}; print("crons:", [s.get("cron") for s in (r.get("schedules") or [])])'
 
       - name: Sync secrets (cron worker)
         if: ${{ github.event.inputs.with_cron == 'true' }}
