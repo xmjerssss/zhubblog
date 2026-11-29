@@ -46,7 +46,9 @@ const WORKER_SECRET_KEYS = [
 
 const LIGHT_FLAGS = [
   "--compact", "true",
-  "--identifier-names-generator", "hexadecimal",
+  // 前端用 mangled（短随机名）而不是 hexadecimal：hexadecimal 会产生长标识符，
+  // 首屏 bundle 会被撑大 60% 以上；mangled 同样是不可读名字，体积接近原样。
+  "--identifier-names-generator", "mangled",
   "--string-array", "false",
   "--control-flow-flattening", "false",
   "--dead-code-injection", "false",
