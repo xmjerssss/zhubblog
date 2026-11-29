@@ -157,6 +157,9 @@ jobs:
 
       - name: Deploy cron/queue worker
         if: ${{ github.event.inputs.with_cron == 'true' }}
+        # queue consumer 若已被既有 Worker 占用（code 11004），不影响 cron 部署，
+        # 因此不阻断后续 secret 同步；迁移完成后可移除 continue-on-error。
+        continue-on-error: true
         run: bunx wrangler deploy --config wrangler.cron.toml
 
       - name: Sync secrets (cron worker)
