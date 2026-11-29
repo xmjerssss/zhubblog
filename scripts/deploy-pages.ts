@@ -16,7 +16,7 @@
  */
 import { $ } from "bun";
 import { readdir, rm, mkdir, stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 
 type ObfuscateLevel = "off" | "light" | "full";
 
@@ -245,35 +245,48 @@ async function obfuscateFile(file: string, level: ObfuscateLevel) {
   const before = (await stat(file)).size;
   const beforeCode = await Bun.file(file).text();
   const beforeExports = exportedNames(beforeCode);
-  const temp = `${file}.obf.tmp`;
 
-  // 数组插值会展开为多个 CLI 参数；字符串插值会被当作单个参数导致 unknown option
-  const result = await $`${process.execPath} x ${OBFUSCATOR} ${file} --output ${temp} ${flags}`.quiet().nothrow();
-  if (result.exitCode !== 0) {
-    await rm(temp, { force: true });
-    throw new Error(`[pages] 混淆失败 ${file}：\n${result.stderr.toString().trim()}`);
-  }
+  // javascript-obfuscator CLI 的 --output 在部分版本中被当作目录处理，产物会落进该目录，
+  // 之后按文件读回就变成 EISDIR。这里不传 --output，改用默认命名 <input>-obfuscated.js 再读回。
+  const workDir = join(dirname(file), `.obf-${basename(file)}.tmp`);
+  await rm(workDir, { recursive: true, force: true });
+  await mkdir(workDir, { recursive: true });
+  const input = join(workDir, "input.js");
+  await Bun.write(input, beforeCode);
 
-  const code = await Bun.file(temp).text();
-
-  // 1) 语法必须仍然合法（ESM）
   try {
-    new Bun.Transpiler({ loader: "js" }).transformSync(code);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw new Error(`[pages] 混淆产物语法非法 ${file}：${String(error)}`);
-  }
+    // 数组插值会展开为多个 CLI 参数；字符串插值会被当成单个参数导致 unknown option
+    const result = await $`${process.execPath} x ${OBFUSCATOR} ${input} ${flags}`.quiet().nothrow();
+    if (result.exitCode !== 0) {
+      throw new Error(`[pages] 混淆失败 ${file}：\n${result.stderr.toString().trim()}`);
+    }
 
-  // 2) 导出面必须与混淆前完全一致，否则 Pages/调用方会拿不到入口
-  const afterExports = exportedNames(code);
-  const missing = [...beforeExports].filter((name) => !afterExports.has(name));
-  if (missing.length > 0) {
-    await rm(temp, { force: true });
-    throw new Error(`[pages] 混淆产物丢失导出 ${missing.join(", ")}：${file}`);
-  }
+    const produced = (await walk(workDir)).filter((item) => item !== input);
+    const target = produced.find((item) => item.endsWith("-obfuscated.js")) ?? produced[0];
+    if (!target) {
+      throw new Error(`[pages] 混淆工具未产出文件 ${file}：${result.stdout.toString().trim()}`);
+    }
 
-  await Bun.write(file, code);
-  await rm(temp, { force: true });
+    const code = await Bun.file(target).text();
+
+    // 1) 语法必须仍然合法（ESM）
+    try {
+      new Bun.Transpiler({ loader: "js" }).transformSync(code);
+    } catch (error) {
+      throw new Error(`[pages] 混淆产物语法非法 ${file}：${String(error)}`);
+    }
+
+    // 2) 导出面必须与混淆前完全一致，否则 Pages/调用方会拿不到入口
+    const afterExports = exportedNames(code);
+    const missing = [...beforeExports].filter((name) => !afterExports.has(name));
+    if (missing.length > 0) {
+      throw new Error(`[pages] 混淆产物丢失导出 ${missing.join(", ")}：${file}`);
+    }
+
+    await Bun.write(file, code);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 
   const raw = (await stat(file)).size;
   const gzip = Bun.gzipSync(await Bun.file(file).arrayBuffer()).length;
