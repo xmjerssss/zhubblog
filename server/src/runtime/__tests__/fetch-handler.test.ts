@@ -127,6 +127,39 @@ describe("handleFetch", () => {
     expect(assetFetches).toBe(0);
   });
 
+  it("serves the SPA shell for the root path even without an Accept header", async () => {
+    const { handleFetch } = await import("../fetch-handler");
+
+    const response = await handleFetch(
+      new Request("http://localhost/"),
+      {
+        ASSETS: {
+          fetch: async (request: Request) =>
+            new URL(request.url).pathname === "/"
+              ? new Response("<!doctype html>", { status: 200 })
+              : new Response("not found", { status: 404 }),
+        },
+      } as unknown as Env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("doctype");
+  });
+
+  it("redirects to the bundled favicon when /favicon.ico is missing", async () => {
+    const { handleFetch } = await import("../fetch-handler");
+
+    const response = await handleFetch(new Request("http://localhost/favicon.ico"), {
+      ASSETS: {
+        fetch: async () => new Response("missing", { status: 404 }),
+      },
+    } as unknown as Env);
+
+    // 构建产物里只有 favicon.png：不要让请求落到应用侧的 favicon 生成逻辑
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get("location") ?? "").pathname).toBe("/favicon.png");
+  });
+
   it("marks hashed assets as long-lived immutable", async () => {
     const { handleFetch } = await import("../fetch-handler");
 
