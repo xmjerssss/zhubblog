@@ -99,9 +99,20 @@ async function tryServeAsset(request: Request, env: Env) {
 
   try {
     const asset = await env.ASSETS.fetch(request);
-    if (asset.status === 200 || (asset.status >= 300 && asset.status < 400)) {
-      return asset;
+    if (asset.status !== 200 && !(asset.status >= 300 && asset.status < 400)) {
+      return null;
     }
+
+    // Pages 开启 SPA 回退后，对不存在的路径也会返回 200 + index.html。
+    // 非 .html 请求拿到 HTML 一律视为没命中：否则缺失的 JS chunk 会被当页面渲染，
+    // /favicon.ico 也会变成一张 HTML「图标」。
+    const pathname = new URL(request.url).pathname;
+    const contentType = asset.headers.get("content-type") ?? "";
+    if (!pathname.endsWith(".html") && contentType.includes("text/html")) {
+      return null;
+    }
+
+    return asset;
   } catch {}
 
   return null;
