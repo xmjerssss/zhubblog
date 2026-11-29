@@ -26,7 +26,7 @@ Cloudflare Worker（辅助，可选但推荐）
 | 对象 | 默认强度 | 说明 |
 | --- | --- | --- |
 | `_worker.js`（服务端） | `full` | 字符串数组 + base64 编码 + 旋转/打乱 + 标识符十六进制重命名 |
-| `assets/*.js`（前端） | `light` | 仅标识符重命名与压缩，**不改字符串**，体积基本不变 |
+| `assets/*.js`（前端） | `light` | 仅压缩 + `mangled` 短随机标识符重命名，**不改字符串**；实测首屏 `index` chunk 174KB → 223KB（gzip 47KB → 55KB），其余 chunk 同步约 +20%~30% |
 
 刻意关闭的选项（都会改变运行行为或破坏 Cloudflare 运行时）：
 
@@ -35,12 +35,16 @@ Cloudflare Worker（辅助，可选但推荐）
 - `controlFlowFlattening`：开销大，Worker CPU 时间有限
 - `renameGlobals`：会打断 `export default` 与模块绑定
 - `stringArrayWrappers*` / `splitStrings`：已在实测中排除（可能让 ESM 产物解析异常）
-- `--identifier-names-generator hexadecimal` + `--compact`：只改局部变量名，不动 `export default`
+- 前端改用 `--identifier-names-generator mangled`（短随机名）：`hexadecimal` 生成的名字更长，会把首屏撑大 60% 以上；两者同样不可读，`mangled` 体积代价小得多
+- `--compact` + 标识符重命名只动局部变量名，不动 `export default` 与字符串字面量
 
 混淆流程内置两道自检：产物必须通过 ESM 语法校验，且 `export` 名集合（含 `default`）与混淆前完全一致，否则直接中止部署。
 
-前端若强上 `full`：首屏 JS 会从约 154KB 涨到 250KB 以上，与已完成的 PR#6~#10 首屏优化相悖，
-因此默认 `light`。如需更强保护：`--client-obfuscate=full`。
+前端若强上 `full`（字符串数组 + base64）：首屏 JS 会从约 174KB 涨到 290KB 以上，与 PR#6~#10 的首屏优化相悖，
+因此默认 `light`。如需更强保护：`--client-obfuscate=full`；若完全不想影响体积：`--client-obfuscate=off`（仅服务端混淆）。
+
+混淆产物体积实测（本次 CI，`full` 服务端 + `light` 前端）：
+`_worker.js` 1486KB → 1459KB（gzip 398KB）；首屏 `index` 174KB → 223KB（gzip 55KB）。
 
 ## 3. 前置条件
 
