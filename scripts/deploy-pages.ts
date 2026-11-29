@@ -25,6 +25,8 @@ type Options = {
   cronWorkerName: string;
   deploy: boolean;
   withCron: boolean;
+  /** 是否在 cron Worker 上声明 queues.consumer；队列已有消费者时会自动降级为 false */
+  withConsumer: boolean;
   skipBuild: boolean;
   configOnly: boolean;
   serverObfuscate: ObfuscateLevel;
@@ -106,6 +108,7 @@ function parseArgs(argv: string[]): Options {
     cronWorkerName: env("CRON_WORKER_NAME", `${env("WORKER_NAME", "rin-server")}-cron`),
     deploy: true,
     withCron: false,
+    withConsumer: true,
     skipBuild: false,
     configOnly: false,
     serverObfuscate: "full",
@@ -115,6 +118,7 @@ function parseArgs(argv: string[]): Options {
   for (const arg of argv) {
     if (arg === "--no-deploy") options.deploy = false;
     else if (arg === "--with-cron") options.withCron = true;
+    else if (arg === "--no-queue-consumer") options.withConsumer = false;
     else if (arg === "--skip-build") options.skipBuild = true;
     else if (arg === "--config-only") {
       options.configOnly = true;
@@ -423,7 +427,13 @@ async function writePagesConfig(options: Options, databaseId: string, r2BucketNa
   console.log("📝 已生成 wrangler.pages.toml");
 }
 
-async function writeCronConfig(options: Options, databaseId: string, r2BucketName: string, taskQueueName: string) {
+async function writeCronConfig(
+  options: Options,
+  databaseId: string,
+  r2BucketName: string,
+  taskQueueName: string,
+  withConsumer: boolean,
+) {
   const content = stripIndent(`
     #:schema node_modules/wrangler/config-schema.json
     # 由 scripts/deploy-pages.ts 生成：承担 Pages 不支持的 cron 与 queue consumer
@@ -437,11 +447,67 @@ async function writeCronConfig(options: Options, databaseId: string, r2BucketNam
     [vars]
     ${varsBlock(sharedVars())}
 
-    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, true, true)}
+    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, withConsumer, true)}
   `);
 
   await Bun.write("wrangler.cron.toml", `${content}\n`);
   console.log("📝 已生成 wrangler.cron.toml");
+}
+
+/**
+ * 调用 Cloudflare API（仅在有 token 与 account id 时可用，本地无凭据时返回 null）。
+ * 用于部署前探测队列消费者，避免 wrangler 因 11004（队列已有消费者）整体失败。
+ */
+async function cfApi(path: string): Promise<any | null> {
+  const token = env("CLOUDFLARE_API_TOKEN", "");
+  const accountId = env("CLOUDFLARE_ACCOUNT_ID", "");
+  if (!token || !accountId) return null;
+
+  try {
+    const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}${path}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) return null;
+    const json = (await response.json()) as { result?: unknown };
+    return json.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 查询队列现有消费者。Cloudflare 限制「一个队列只能有一个消费者」，
+ * 因此当既有 Workers 版仍在消费同一队列时，cron Worker 只能注册 producer。
+ */
+async function findQueueConsumer(queueName: string): Promise<{ script?: string } | null> {
+  const queues = (await cfApi(`/queues?name=${encodeURIComponent(queueName)}`)) as
+    | Array<{ queue_id?: string; queue_name?: string }>
+    | null;
+  if (!Array.isArray(queues)) return null;
+
+  const queue = queues.find((item) => item.queue_name === queueName) ?? queues[0];
+  if (!queue?.queue_id) return null;
+
+  const consumers = (await cfApi(`/queues/${queue.queue_id}/consumers`)) as
+    | Array<{ script?: string; script_name?: string; service?: string }>
+    | null;
+  const first = Array.isArray(consumers) ? consumers[0] : null;
+  if (!first) return null;
+
+  return { script: first.script_name ?? first.script ?? first.service };
+}
+
+/** 部署后回读 cron 触发器，确认 Pages 缺失的定时任务确实挂在辅助 Worker 上 */
+async function reportCronSchedules(workerName: string) {
+  const result = (await cfApi(`/workers/scripts/${workerName}/schedules`)) as
+    | { schedules?: Array<{ cron?: string }> }
+    | null;
+  const crons = (result?.schedules ?? []).map((item) => item.cron).filter(Boolean);
+  if (crons.length > 0) {
+    console.log(`✅ ${workerName} 已挂载 cron 触发器：${crons.join(", ")}`);
+  } else {
+    console.log(`ℹ️ 未能回读 ${workerName} 的 cron 触发器（缺少 API token 或无权限），请到控制台确认`);
+  }
 }
 
 async function resolveDatabaseId() {
@@ -515,11 +581,36 @@ async function deployPages(options: Options) {
   await syncSecrets("pages", options.projectName);
 }
 
-async function deployCron(options: Options) {
+async function deployCron(options: Options, databaseId: string, r2BucketName: string, taskQueueName: string) {
   console.log(`🚀 部署 cron/queue 辅助 Worker ${options.cronWorkerName}`);
+
+  let withConsumer = options.withConsumer;
+  if (withConsumer) {
+    const existing = await findQueueConsumer(taskQueueName);
+    if (existing) {
+      withConsumer = false;
+      console.log(
+        `⏭️ 队列 ${taskQueueName} 已有消费者（${existing.script ?? "未知 Worker"}）：` +
+          `${options.cronWorkerName} 只声明 producer，避免 Cloudflare 11004 导致整个部署失败`,
+      );
+    }
+  }
+
+  // 消费者判定结果可能在部署阶段才拿到，这里按最终结论重写一次配置
+  await writeCronConfig(options, databaseId, r2BucketName, taskQueueName, withConsumer);
+
   const result = await $`${process.execPath} x wrangler deploy --config wrangler.cron.toml`.nothrow();
   if (result.exitCode !== 0) throw new Error(`[pages] cron Worker 部署失败：${result.stderr.toString().trim()}`);
+
   await syncSecrets("worker", "wrangler.cron.toml");
+  await reportCronSchedules(options.cronWorkerName);
+
+  if (!withConsumer) {
+    console.log(
+      `ℹ️ 队列 ${taskQueueName} 的消费仍由既有 Worker 承担；如需切到 ${options.cronWorkerName}，` +
+        `先删掉原消费者再带 --with-cron 重跑（不要加 --no-queue-consumer）`,
+    );
+  }
 }
 
 async function main() {
@@ -531,8 +622,11 @@ async function main() {
   if (options.configOnly) {
     // 仅供 CI 部署阶段在目标账号上重新生成 wrangler 配置（如 D1 id 与本账号一致）
     const id = await resolveDatabaseId();
+    // 配置生成阶段就先探一次队列消费者：CI 里随后直接 wrangler deploy，
+    // 若把 consumers 写进配置，11004 会让整个 cron Worker 部署回滚。
+    const withConsumer = options.withConsumer ? !(await findQueueConsumer(taskQueueName)) : false;
     await writePagesConfig(options, id, r2BucketName, taskQueueName);
-    await writeCronConfig(options, id, r2BucketName, taskQueueName);
+    await writeCronConfig(options, id, r2BucketName, taskQueueName, withConsumer);
     return;
   }
 
@@ -546,7 +640,7 @@ async function main() {
 
   const databaseId = await resolveDatabaseId();
   await writePagesConfig(options, databaseId, r2BucketName, taskQueueName);
-  await writeCronConfig(options, databaseId, r2BucketName, taskQueueName);
+  await writeCronConfig(options, databaseId, r2BucketName, taskQueueName, options.withConsumer);
 
   const files = await walk("dist/pages");
   const sizes = await Promise.all(files.map(async (file) => (await stat(file)).size));
@@ -569,7 +663,7 @@ async function main() {
   }
 
   await deployPages(options);
-  if (options.withCron) await deployCron(options);
+  if (options.withCron) await deployCron(options, databaseId, r2BucketName, taskQueueName);
   else console.log("ℹ️ 未指定 --with-cron：定时任务与 AI 摘要队列不会被消费");
 }
 
