@@ -55,7 +55,7 @@ const LIGHT_FLAGS = [
   "--disable-console-output", "false",
   "--rename-globals", "false",
   "--source-map", "false",
-].join(" ");
+];
 
 const FULL_FLAGS = [
   "--compact", "true",
@@ -73,7 +73,7 @@ const FULL_FLAGS = [
   // 顶层标识符重命名在部分运行时依赖 `fn.name` 的代码上会出错，功能优先，保持关闭。
   "--rename-globals", "false",
   "--source-map", "false",
-].join(" ");
+];
 
 /** 与 strip-indent 等价的最小实现，避免脚本依赖 workspace 包 */
 function stripIndent(text: string): string {
@@ -247,6 +247,7 @@ async function obfuscateFile(file: string, level: ObfuscateLevel) {
   const beforeExports = exportedNames(beforeCode);
   const temp = `${file}.obf.tmp`;
 
+  // 数组插值会展开为多个 CLI 参数；字符串插值会被当作单个参数导致 unknown option
   const result = await $`${process.execPath} x ${OBFUSCATOR} ${file} --output ${temp} ${flags}`.quiet().nothrow();
   if (result.exitCode !== 0) {
     await rm(temp, { force: true });
