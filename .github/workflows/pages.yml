@@ -493,3 +493,81 @@ jobs:
           curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
           curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
           curl -s -o /dev/null -w "deep: %{http_code}\n" -H "Accept: text/html" --max-time 20 "https://$DOMAIN/about" || true
+
+  fix-pages-cname:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_pages_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_pages_domain }}
+      PROJECT: ${{ github.event.inputs.bind_pages_project }}
+    steps:
+      - name: Ensure CNAME -> pages.dev
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          PROJECT = (os.environ.get("PROJECT") or "rin-pages").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  return {"success": False, "status": e.code,
+                          "errors": e.read().decode("utf-8", "ignore")[:400]}
+
+          pj = call(f"/accounts/{ACC}/pages/projects/{PROJECT}")
+          target = (pj.get("result") or {}).get("subdomain") or f"{PROJECT}.pages.dev"
+          print("pages target:", target)
+
+          zones = call(f"/zones?name={DOMAIN}").get("result") or []
+          if not zones:
+              print("no zone in account:", DOMAIN)
+              raise SystemExit(1)
+          zid = zones[0]["id"]
+          print("zone:", DOMAIN, zid)
+
+          recs = call(f"/zones/{zid}/dns_records?per_page=100").get("result") or []
+          print("dns now:", [(r["type"], r["name"], r.get("content")) for r in recs][:8])
+
+          hit = [r for r in recs if r["name"] == DOMAIN and r["type"] == "CNAME"]
+          body = {"type": "CNAME", "name": DOMAIN, "content": target, "proxied": True, "ttl": 1}
+          if hit:
+              r = call(f"/zones/{zid}/dns_records/{hit[0]['id']}", "PUT", body)
+              print("update cname:", r.get("success"), r.get("errors") or "")
+          else:
+              r = call(f"/zones/{zid}/dns_records", "POST", body)
+              print("create cname:", r.get("success"), r.get("errors") or "")
+              if not r.get("success"):
+                  raise SystemExit(1)
+
+          for i in range(15):
+              time.sleep(10)
+              d = call(f"/accounts/{ACC}/pages/projects/{PROJECT}/domains/{DOMAIN}").get("result") or {}
+              st = d.get("status")
+              print(f"poll {i}: {st} {json.dumps(d.get('verification_data') or {}, ensure_ascii=False)[:150]}")
+              if st == "active":
+                  break
+          PY
+
+      - name: Probe
+        run: |
+          sleep 15
+          for i in 1 2 3 4 5 6 7 8; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "api: %{http_code}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
+\n
