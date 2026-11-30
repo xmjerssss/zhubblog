@@ -31,6 +31,16 @@ on:
         required: false
         default: true
         type: boolean
+      bind_worker_domain:
+        description: '给 Workers 版绑定自定义域名（填 zbk.us.ci 之类，留空跳过）'
+        required: false
+        default: ''
+        type: string
+      bind_worker_name:
+        description: '要绑定域名的 Worker 名'
+        required: false
+        default: 'rin-server'
+        type: string
       inspect:
         description: '仅打印账号拓扑（Workers / 队列消费者 / D1 / Pages 绑定），不做任何部署'
         required: false
@@ -326,3 +336,82 @@ jobs:
           if [ "$(python3 -c 'import json;print(len(json.load(open(".pages-secrets.json"))))')" != "0" ]; then
             bunx wrangler secret bulk .pages-secrets.json --config wrangler.cron.toml
           fi
+
+  bind-domain:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_worker_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_worker_domain }}
+      WORKER: ${{ github.event.inputs.bind_worker_name }}
+    steps:
+      - name: Bind Workers custom domain
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          WORKER = (os.environ.get("WORKER") or "rin-server").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  return {"success": False, "status": e.code,
+                          "errors": [json.loads(e.read().decode("utf-8", "ignore") or "{}")]}
+
+          zones = call(f"/zones?name={DOMAIN}").get("result") or []
+          if not zones:
+              print(f"❌ 账号内找不到 zone: {DOMAIN}（该域名可能不在本账号托管）")
+              raise SystemExit(1)
+          zone = zones[0]
+          zone_id = zone["id"]
+          print(f"zone: {zone['name']} ({zone_id}) status={zone.get('status')}")
+
+          existing = call(f"/accounts/{ACC}/workers/domains").get("result") or []
+          hit = [d for d in existing if d.get("hostname") == DOMAIN]
+          if hit:
+              d = hit[0]
+              print(f"已存在绑定: {DOMAIN} -> {d.get('service')} ({d.get('environment')})")
+              if d.get("service") != WORKER:
+                  r = call(f"/accounts/{ACC}/workers/domains/{d['id']}", "PUT",
+                           {"zone_id": zone_id, "hostname": DOMAIN, "service": WORKER, "environment": "production"})
+                  print("改绑:", r.get("success"), r.get("errors"))
+          else:
+              r = call(f"/accounts/{ACC}/workers/domains", "POST",
+                       {"zone_id": zone_id, "hostname": DOMAIN, "service": WORKER, "environment": "production"})
+              print("绑定:", r.get("success"), r.get("errors") or "")
+              if not r.get("success"):
+                  raise SystemExit(1)
+
+          for i in range(10):
+              time.sleep(6)
+              cur = call(f"/accounts/{ACC}/workers/domains").get("result") or []
+              d = [x for x in cur if x.get("hostname") == DOMAIN]
+              if d:
+                  d = d[0]
+                  print(f"回读: hostname={d.get('hostname')} service={d.get('service')} "
+                        f"cert={d.get('certificate_status') or d.get('cert_status')}")
+                  break
+          PY
+
+      - name: Probe domain
+        run: |
+          sleep 20
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
+          curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
