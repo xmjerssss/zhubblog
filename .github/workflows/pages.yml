@@ -90,29 +90,35 @@ jobs:
               print("d1:", d.get("name"), d.get("uuid"))
 
           print("======== R2 ========")
-          for b in (get("/r2/buckets") or []):
+          r2 = get("/r2/buckets")
+          if isinstance(r2, dict) and "buckets" in r2:
+              r2 = r2["buckets"]
+          for b in (r2 if isinstance(r2, list) else []):
               print("r2:", b.get("name"))
 
           print("======== KV ========")
           for k in (get("/storage/kv/namespaces") or []):
-              print("kv:", k.get("title"), k.get("id"))
+              if isinstance(k, dict):
+                  print("kv:", k.get("title"), k.get("id"))
 
           print("======== PAGES rin-pages ========")
           proj = get("/pages/projects/rin-pages")
           if isinstance(proj, dict) and "deployment_configs" in proj:
               cfg = (proj.get("deployment_configs") or {}).get("production") or {}
-              print("subdomain:", proj.get("subdomain"), "| domains:", proj.get("domains"))
+              print("subdomain:", proj.get("subdomain"))
+              print("domains:", proj.get("domains"))
               print("d1 bindings:", {k: (v or {}).get("id") for k, v in (cfg.get("d1_databases") or {}).items()})
               print("r2 bindings:", {k: (v or {}).get("name") for k, v in (cfg.get("r2_buckets") or {}).items()})
               print("queue producers:", {k: (v or {}).get("name") for k, v in (cfg.get("queue_producers") or {}).items()})
               print("kv bindings:", {k: (v or {}).get("namespace_id") for k, v in (cfg.get("kv_namespaces") or {}).items()})
               print("env var keys:", sorted((cfg.get("env_vars") or {}).keys()))
+              print("env var values:", {k: (v or {}).get("value") for k, v in (cfg.get("env_vars") or {}).items()})
               print("secret keys:", sorted((cfg.get("secrets") or {}).keys()))
           else:
-              print(proj)
+              print(str(proj)[:300])
 
           print("======== WORKER DOMAINS ========")
-          print(json.dumps(get("/workers/domains"), ensure_ascii=False)[:1500])
+          print(json.dumps(get("/workers/domains"), ensure_ascii=False)[:2000])
 
           print("======== SCRIPT BINDINGS ========")
           for n in names:
