@@ -117,6 +117,14 @@ jobs:
           else:
               print(str(proj)[:300])
 
+          print("======== ZONES ========")
+          zones = get("/zones?per_page=50")
+          if isinstance(zones, list):
+              for zone in zones:
+                  print("zone:", zone.get("name"), zone.get("id"), zone.get("status"))
+          else:
+              print("zones: n/a", zones)
+
           print("======== WORKERS.DEV ========")
           print("subdomain:", get("/workers/subdomain"))
 
