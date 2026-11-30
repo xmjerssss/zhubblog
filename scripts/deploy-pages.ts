@@ -650,9 +650,16 @@ async function deployCron(options: Options, databaseId: string, r2BucketName: st
   // 独立队列 + 独占 consumer：Pages 轨道的定时任务与队列消费只由该 Worker 承担
   await ensureQueue(taskQueueName);
 
-  if (env("ENABLE_AI_BINDING", "auto") !== "false" && (await detectWorkersAI())) {
+  // 默认挂 AI binding，与原 Workers 版能力对齐；账户未开通时会由 wrangler 明确报错，
+  // 需要回退时给 ENABLE_AI_BINDING=false。
+  if (env("ENABLE_AI_BINDING", "true") !== "false") {
     process.env.ENABLE_AI_BINDING = "true";
-    console.log("✅ 账号已开通 Workers AI：cron Worker 将挂载 AI binding");
+    const aiReady = await detectWorkersAI();
+    console.log(
+      aiReady
+        ? "✅ 账号 Workers AI 可用：cron Worker 挂载 AI binding"
+        : "ℹ️ 未能通过 API 确认 Workers AI（权限不足），仍按默认挂载 AI binding",
+    );
   }
 
   let withConsumer = options.withConsumer;
