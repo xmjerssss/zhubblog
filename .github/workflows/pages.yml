@@ -173,7 +173,7 @@ jobs:
           CLIENT_OBFUSCATE: ${{ github.event.inputs.client_obfuscate || 'light' }}
           D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID || '00000000-0000-0000-0000-000000000000' }}
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
-          TASK_QUEUE_NAME: ${{ vars.TASK_QUEUE_NAME || 'rin-server-tasks' }}
+          PAGES_TASK_QUEUE_NAME: ${{ vars.PAGES_TASK_QUEUE_NAME || 'rin-server-pages-tasks' }}
         run: |
           bun scripts/deploy-pages.ts --no-deploy --skip-build \
             --server-obfuscate="$SERVER_OBFUSCATE" \
@@ -202,7 +202,10 @@ jobs:
       CRON_WORKER_NAME: ${{ vars.CRON_WORKER_NAME || 'rin-server-cron' }}
       D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
       R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
-      TASK_QUEUE_NAME: ${{ vars.TASK_QUEUE_NAME || 'rin-server-tasks' }}
+      # 双轨隔离：Pages 轨道用独立队列，原 Workers 版继续独占 rin-server-tasks 的消费者
+      PAGES_TASK_QUEUE_NAME: ${{ vars.PAGES_TASK_QUEUE_NAME || 'rin-server-pages-tasks' }}
+      # 错开原 Workers 版的 */20，避免同一分钟双跑定时任务
+      PAGES_CRON_SCHEDULE: ${{ vars.PAGES_CRON_SCHEDULE || '5,25,45 * * * *' }}
       JWT_SECRET: ${{ secrets.JWT_SECRET }}
       ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
       ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
@@ -233,6 +236,11 @@ jobs:
           bun scripts/deploy-pages.ts --config-only
           mkdir -p dist
           cp -r ./pages-bundle/dist/pages ./dist/pages
+
+      - name: Ensure Pages task queue exists
+        run: |
+          # 独立队列：不存在则创建（已存在时报错可忽略），保证 producer 声明不会因队列缺失失败
+          bunx wrangler queues create "$PAGES_TASK_QUEUE_NAME" || true
 
       - name: Ensure Pages project exists
         run: bunx wrangler pages project create "$PAGES_PROJECT_NAME" --production-branch main || true
