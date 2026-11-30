@@ -402,6 +402,7 @@ function bindingsBlock(
   taskQueueName: string,
   withConsumer: boolean,
   withPlacement: boolean,
+  withAI: boolean,
 ) {
   const blocks: string[] = [];
 
@@ -414,8 +415,8 @@ function bindingsBlock(
     `));
   }
 
-  // Workers AI 需要账户已开通，默认不挂载，避免部署阶段报错
-  if (env("ENABLE_AI_BINDING", "false") === "true") {
+  // AI binding 默认挂载到 cron Worker（与原 Workers 版能力对齐，AI 摘要任务在其上执行）
+  if (withAI && env("ENABLE_AI_BINDING", "true") !== "false") {
     blocks.push(stripIndent(`
       [ai]
       binding = "AI"
@@ -470,7 +471,7 @@ async function writePagesConfig(options: Options, databaseId: string, r2BucketNa
     [vars]
     ${varsBlock(sharedVars())}
 
-    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, false, false)}
+    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, false, false, false)}
   `);
 
   await Bun.write("wrangler.pages.toml", `${content}\n`);
@@ -499,7 +500,7 @@ async function writeCronConfig(
     [vars]
     ${varsBlock(sharedVars())}
 
-    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, withConsumer, true)}
+    ${bindingsBlock(databaseId, r2BucketName, taskQueueName, withConsumer, true, true)}
   `);
 
   await Bun.write("wrangler.cron.toml", `${content}\n`);
