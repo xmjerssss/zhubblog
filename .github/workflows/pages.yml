@@ -570,4 +570,3 @@ jobs:
             sleep 15
           done
           curl -s -o /dev/null -w "api: %{http_code}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
-\n
