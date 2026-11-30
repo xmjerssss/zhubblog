@@ -31,6 +31,11 @@ on:
         required: false
         default: true
         type: boolean
+      inspect:
+        description: '仅打印账号拓扑（Workers / 队列消费者 / D1 / Pages 绑定），不做任何部署'
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
@@ -39,7 +44,97 @@ permissions:
   contents: read
 
 jobs:
+  inspect:
+    if: ${{ github.event.inputs.inspect == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Dump account topology (read-only)
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          BASE = f"https://api.cloudflare.com/client/v4/accounts/{ACC}"
+
+          def get(path):
+              rq = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + TOK})
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60)).get("result")
+              except urllib.error.HTTPError as e:
+                  return {"__error__": e.code}
+
+          print("ACCOUNT", ACC)
+          print("======== WORKERS ========")
+          scripts = get("/workers/scripts") or []
+          names = [s.get("id") for s in scripts] if isinstance(scripts, list) else []
+          for s in scripts if isinstance(scripts, list) else []:
+              print("worker:", s.get("id"), "modified:", s.get("modified_on"))
+          for n in names:
+              sch = get(f"/workers/scripts/{n}/schedules")
+              crons = [x.get("cron") for x in (sch.get("schedules") or [])] if isinstance(sch, dict) else sch
+              print(f"  [{n}] crons={crons}")
+
+          print("======== QUEUES ========")
+          for q in (get("/queues") or []):
+              cons = get(f"/queues/{q.get('queue_id')}/consumers")
+              detail = [{"script": c.get("script"), "type": c.get("type")} for c in cons] if isinstance(cons, list) else cons
+              print(f"queue {q.get('queue_name')} id={q.get('queue_id')} consumers={detail}")
+
+          print("======== D1 ========")
+          for d in (get("/d1/database") or []):
+              print("d1:", d.get("name"), d.get("uuid"))
+
+          print("======== R2 ========")
+          for b in (get("/r2/buckets") or []):
+              print("r2:", b.get("name"))
+
+          print("======== KV ========")
+          for k in (get("/storage/kv/namespaces") or []):
+              print("kv:", k.get("title"), k.get("id"))
+
+          print("======== PAGES rin-pages ========")
+          proj = get("/pages/projects/rin-pages")
+          if isinstance(proj, dict) and "deployment_configs" in proj:
+              cfg = (proj.get("deployment_configs") or {}).get("production") or {}
+              print("subdomain:", proj.get("subdomain"), "| domains:", proj.get("domains"))
+              print("d1 bindings:", {k: (v or {}).get("id") for k, v in (cfg.get("d1_databases") or {}).items()})
+              print("r2 bindings:", {k: (v or {}).get("name") for k, v in (cfg.get("r2_buckets") or {}).items()})
+              print("queue producers:", {k: (v or {}).get("name") for k, v in (cfg.get("queue_producers") or {}).items()})
+              print("kv bindings:", {k: (v or {}).get("namespace_id") for k, v in (cfg.get("kv_namespaces") or {}).items()})
+              print("env var keys:", sorted((cfg.get("env_vars") or {}).keys()))
+              print("secret keys:", sorted((cfg.get("secrets") or {}).keys()))
+          else:
+              print(proj)
+
+          print("======== WORKER DOMAINS ========")
+          print(json.dumps(get("/workers/domains"), ensure_ascii=False)[:1500])
+
+          print("======== SCRIPT BINDINGS ========")
+          for n in names:
+              if n in ("", None):
+                  continue
+              st = get(f"/workers/scripts/{n}/settings")
+              if isinstance(st, dict) and "bindings" in st:
+                  out = []
+                  for b in st["bindings"]:
+                      if b.get("type") == "plain_text":
+                          out.append(("plain_text", b.get("name"), "(hidden-value)"))
+                      else:
+                          out.append((b.get("type"), b.get("name"),
+                                      b.get("namespace_id") or b.get("id") or b.get("bucket_name") or b.get("queue_name") or ""))
+                  print(f"[{n}] compat={st.get('compatibility_date')}")
+                  for o in out:
+                      print("   ", o)
+                  print("   cron triggers:", st.get("cron_triggers") or "n/a")
+          PY
+
   build-pages:
+    if: ${{ github.event.inputs.inspect != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
