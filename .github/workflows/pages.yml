@@ -117,6 +117,9 @@ jobs:
           else:
               print(str(proj)[:300])
 
+          print("======== WORKERS.DEV ========")
+          print("subdomain:", get("/workers/subdomain"))
+
           print("======== WORKER DOMAINS ========")
           print(json.dumps(get("/workers/domains"), ensure_ascii=False)[:2000])
 
