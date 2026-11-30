@@ -323,11 +323,47 @@ async function obfuscatePages(distPages: string, options: Options) {
   }
 }
 
+/** 从原 Workers 版继承的 plain_text 变量（部署前拉取，保证两条轨道配置完全一致） */
+let importedVars: Record<string, string> | null = null;
+
+/**
+ * 读取原 Workers 版的 plain_text 变量真值。
+ * Pages / cron Worker 的 vars 若留空（如 S3_BUCKET、CACHE_STORAGE_MODE），
+ * 会让两条轨道行为不一致（缓存写入失败、媒体读不到），因此默认继承。
+ * 需要保留 Pages 自有配置时设 IMPORT_VARS_FROM_WORKER=false。
+ */
+async function importVarsFromSourceWorker() {
+  if (env("IMPORT_VARS_FROM_WORKER", "true") === "false") return null;
+
+  const source = env("SOURCE_WORKER_NAME", env("WORKER_NAME", "rin-server"));
+  const settings = (await cfApi(`/workers/scripts/${source}/settings`)) as
+    | { bindings?: Array<{ type?: string; name?: string; text?: string }> }
+    | null;
+  const bindings = settings?.bindings;
+  if (!Array.isArray(bindings)) {
+    console.warn(`⚠️ 未能读取 ${source} 的变量（缺少 API 权限？），继续使用 Pages 侧默认值`);
+    return null;
+  }
+
+  const vars: Record<string, string> = {};
+  for (const binding of bindings) {
+    if (binding.type === "plain_text" && typeof binding.name === "string") {
+      vars[binding.name] = binding.text ?? "";
+    }
+  }
+
+  const count = Object.keys(vars).length;
+  if (count === 0) return null;
+
+  console.log(`✅ 已从 ${source} 继承 ${count} 个 plain_text 变量，保证与 Workers 版行为一致`);
+  return vars;
+}
+
 function sharedVars(): Record<string, string> {
   const r2BucketName = env("R2_BUCKET_NAME", "");
   const accountId = env("CLOUDFLARE_ACCOUNT_ID", "");
 
-  return {
+  const base: Record<string, string> = {
     S3_FOLDER: env("S3_FOLDER", "images/"),
     S3_CACHE_FOLDER: env("S3_CACHE_FOLDER", "cache/"),
     S3_REGION: env("S3_REGION", "auto"),
@@ -346,6 +382,9 @@ function sharedVars(): Record<string, string> {
     RSS_ENABLE: env("RSS_ENABLE", "false"),
     FRONTEND_URL: env("FRONTEND_URL", ""),
   };
+
+  // 继承值优先：它才是原 Workers 版线上真正生效的配置
+  return importedVars ? { ...base, ...importedVars } : base;
 }
 
 function varsBlock(vars: Record<string, string>) {
@@ -702,6 +741,7 @@ async function main() {
   if (options.configOnly) {
     // 仅供 CI 部署阶段在目标账号上重新生成 wrangler 配置（如 D1 id 与本账号一致）
     await ensureQueue(taskQueueName);
+    importedVars = await importVarsFromSourceWorker();
     const id = await resolveDatabaseId();
     // 配置生成阶段就先探一次队列消费者：CI 里随后直接 wrangler deploy，
     // 若把 consumers 写进配置，11004 会让整个 cron Worker 部署回滚。
@@ -719,6 +759,7 @@ async function main() {
   await assemblePages("dist/pages");
   await obfuscatePages("dist/pages", options);
 
+  importedVars = await importVarsFromSourceWorker();
   const databaseId = await resolveDatabaseId();
   await writePagesConfig(options, databaseId, r2BucketName, taskQueueName);
   await writeCronConfig(options, databaseId, r2BucketName, taskQueueName, options.withConsumer);
