@@ -37,7 +37,7 @@ type Options = {
 const COMPATIBILITY_DATE = "2025-03-21";
 const OBFUSCATOR = "javascript-obfuscator@4.1.1";
 /**
- * Pages 轨道独立的 cron 表达式：默认错开原 Workers 版的 `*/20`（0/20/40 分），
+ * Pages 轨道独立的 cron 表达式：默认错开原 Workers 版的每 20 分钟（0/20/40 分），
  * 避免两条轨道在同一分钟双跑 scheduled（备份快照、友链检查、rss/sitemap 生成）。
  */
 const DEFAULT_PAGES_CRON = "5,25,45 * * * *";
