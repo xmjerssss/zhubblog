@@ -117,6 +117,23 @@ jobs:
           else:
               print(str(proj)[:300])
 
+          print("======== ZONE LOOKUP (zbk.us.ci) ========")
+          ROOT = "https://api.cloudflare.com/client/v4"
+          def rget(path):
+              rq = urllib.request.Request(ROOT + path, headers={"Authorization": "Bearer " + TOK})
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60)).get("result")
+              except urllib.error.HTTPError as e:
+                  return {"__error__": e.code, "body": e.read()[:300].decode("utf-8", "ignore")}
+          zl = rget("/zones?name=zbk.us.ci")
+          if isinstance(zl, list):
+              for z in zl:
+                  print(" hit:", z.get("name"), z.get("id"), z.get("status"), "account:", (z.get("account") or {}).get("id"))
+              if not zl:
+                  print(" hit: none in this account")
+          else:
+              print(" lookup failed:", zl)
+
           print("======== ZONES ========")
           zones = get("/zones?per_page=50")
           if isinstance(zones, list):
