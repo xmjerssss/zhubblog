@@ -36,6 +36,17 @@ type Options = {
 // 与 Workers 版 wrangler.toml 保持完全一致，兼容性日期不同会造成运行时行为差异
 const COMPATIBILITY_DATE = "2025-03-21";
 const OBFUSCATOR = "javascript-obfuscator@4.1.1";
+/**
+ * Pages 轨道独立的 cron 表达式：默认错开原 Workers 版的 `*/20`（0/20/40 分），
+ * 避免两条轨道在同一分钟双跑 scheduled（备份快照、友链检查、rss/sitemap 生成）。
+ */
+const DEFAULT_PAGES_CRON = "5,25,45 * * * *";
+
+/** Pages 轨道独立的队列名，与原 Workers 版的 <worker>-tasks 完全隔离 */
+function resolvePagesQueueName(workerName: string) {
+  return env("PAGES_TASK_QUEUE_NAME", `${workerName}-pages-tasks`);
+}
+
 const WORKER_SECRET_KEYS = [
   "JWT_SECRET",
   "ADMIN_USERNAME",
@@ -434,6 +445,7 @@ async function writeCronConfig(
   taskQueueName: string,
   withConsumer: boolean,
 ) {
+  const cronSchedule = env("PAGES_CRON_SCHEDULE", DEFAULT_PAGES_CRON);
   const content = stripIndent(`
     #:schema node_modules/wrangler/config-schema.json
     # 由 scripts/deploy-pages.ts 生成：承担 Pages 不支持的 cron 与 queue consumer
@@ -442,7 +454,8 @@ async function writeCronConfig(
     compatibility_date = "${COMPATIBILITY_DATE}"
 
     [triggers]
-    crons = ["*/20 * * * *"]
+    # 与 Workers 版 */20 错峰，保证两条轨道各自跑、互不叠加
+    crons = ["${cronSchedule}"]
 
     [vars]
     ${varsBlock(sharedVars())}
@@ -495,6 +508,55 @@ async function findQueueConsumer(queueName: string): Promise<{ script?: string }
   if (!first) return null;
 
   return { script: first.script_name ?? first.script ?? first.service };
+}
+
+/**
+ * 确保队列存在（幂等）。队列不存在时 producer 声明会让 wrangler 直接报错，
+ * 因此在部署 Pages / cron Worker 之前先创建。
+ */
+async function ensureQueue(queueName: string) {
+  const queues = (await cfApi(`/queues?name=${encodeURIComponent(queueName)}`)) as
+    | Array<{ queue_name?: string }>
+    | null;
+  if (Array.isArray(queues) && queues.some((item) => item.queue_name === queueName)) {
+    console.log(`✅ 队列已存在：${queueName}`);
+    return true;
+  }
+
+  const token = env("CLOUDFLARE_API_TOKEN", "");
+  const accountId = env("CLOUDFLARE_ACCOUNT_ID", "");
+  if (!token || !accountId) {
+    console.log(`ℹ️ 缺少 API 凭据，跳过队列创建（请自行确认 ${queueName} 已存在）`);
+    return false;
+  }
+
+  try {
+    const response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/queues`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ queue_name: queueName }),
+      },
+    );
+    if (response.ok) {
+      console.log(`✅ 已创建队列：${queueName}`);
+      return true;
+    }
+    console.warn(`⚠️ 队列 ${queueName} 创建返回 ${response.status}，继续尝试部署`);
+  } catch (error) {
+    console.warn(`⚠️ 队列 ${queueName} 创建失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  return false;
+}
+
+/**
+ * 探测账号是否开通 Workers AI：开通则给 cron Worker 挂 AI binding，
+ * 让 Pages 轨道在后台选择「Workers AI」供应商时同样可用（与原 Workers 版能力对齐）。
+ */
+async function detectWorkersAI() {
+  const models = await cfApi(`/ai/models/search?per_page=1`);
+  return models !== null;
 }
 
 /** 部署后回读 cron 触发器，确认 Pages 缺失的定时任务确实挂在辅助 Worker 上 */
@@ -571,6 +633,7 @@ async function syncSecrets(target: "pages" | "worker", projectNameOrConfig: stri
 
 async function deployPages(options: Options) {
   console.log(`🚀 部署 Pages 项目 ${options.projectName}`);
+  await ensureQueue(taskQueueName);
   await $`${process.execPath} x wrangler pages project create ${options.projectName} --production-branch main`.quiet().nothrow();
 
   // 必须带 --config：Pages 项目的 D1 / R2 / Queue producers / vars 全部来自该配置文件
@@ -583,6 +646,14 @@ async function deployPages(options: Options) {
 
 async function deployCron(options: Options, databaseId: string, r2BucketName: string, taskQueueName: string) {
   console.log(`🚀 部署 cron/queue 辅助 Worker ${options.cronWorkerName}`);
+
+  // 独立队列 + 独占 consumer：Pages 轨道的定时任务与队列消费只由该 Worker 承担
+  await ensureQueue(taskQueueName);
+
+  if (env("ENABLE_AI_BINDING", "auto") !== "false" && (await detectWorkersAI())) {
+    process.env.ENABLE_AI_BINDING = "true";
+    console.log("✅ 账号已开通 Workers AI：cron Worker 将挂载 AI binding");
+  }
 
   let withConsumer = options.withConsumer;
   if (withConsumer) {
@@ -616,11 +687,14 @@ async function deployCron(options: Options, databaseId: string, r2BucketName: st
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const workerName = env("WORKER_NAME", "rin-server");
-  const taskQueueName = env("TASK_QUEUE_NAME", env("AI_SUMMARY_QUEUE_NAME", `${workerName}-tasks`));
+  // Pages 轨道使用独立队列：原 Workers 版仍在消费 <worker>-tasks，
+  // 此处不碰它，双轨各自的 AI 摘要任务走各自队列与各自 consumer。
+  const taskQueueName = resolvePagesQueueName(workerName);
   const r2BucketName = env("R2_BUCKET_NAME", "");
 
   if (options.configOnly) {
     // 仅供 CI 部署阶段在目标账号上重新生成 wrangler 配置（如 D1 id 与本账号一致）
+    await ensureQueue(taskQueueName);
     const id = await resolveDatabaseId();
     // 配置生成阶段就先探一次队列消费者：CI 里随后直接 wrangler deploy，
     // 若把 consumers 写进配置，11004 会让整个 cron Worker 部署回滚。
