@@ -112,7 +112,8 @@ bun scripts/deploy-pages.ts --no-deploy --skip-build
 | `/api/*` 重写 | fetch-handler | 同左 |
 | feed / sitemap / robots | 路由到 Hono | 同左 |
 | 静态资源缓存 | `_headers` + 响应头 | 同左（`_headers` 随产物一起上传） |
-| D1 / R2 / AI / Queue producer | 原生 binding | Pages bindings（`wrangler.pages.toml` 下发；AI 需 `ENABLE_AI_BINDING=true`） |
+| D1 / R2 / Queue producer | 原生 binding | Pages bindings（`wrangler.pages.toml` 下发） |
+| Workers AI | 原生 `[ai]` | 挂在辅助 Worker 上（默认开启，`ENABLE_AI_BINDING=false` 可关） |
 | Cron Triggers | `[triggers] crons` | 辅助 Worker |
 | Queue consumer | `[[queues.consumers]]` | 辅助 Worker |
 | `[placement] smart` | 有 | Pages 不支持，性能略有差异，功能不受影响 |
@@ -123,3 +124,49 @@ bun scripts/deploy-pages.ts --no-deploy --skip-build
 - Pages 项目首次部署后再绑定自定义域名，D1/R2 binding 不会丢；但改 `wrangler.pages.toml` 后需重新部署
 - 混淆不影响 D1 迁移：迁移仍用 `bun run db:migrate`
 - 上线前建议先用 Pages 的预览分支（`--branch preview`）验证一轮读写、上传、feed、定时任务
+
+## 9. 与 Workers 版双轨共存
+
+目标：原 Workers 版（`rin-server`）不动，Pages 版（`rin-pages` + `rin-server-cron`）独立可用，两条轨道互不影响。
+
+| 资源 | Workers 轨道 | Pages 轨道 | 是否冲突 |
+| --- | --- | --- | --- |
+| 站点入口 | `rin-server.cf2-daf.workers.dev` / 自定义域 | `rin-pages.pages.dev` / 自定义域 | 无 |
+| 计算 | Workers 版 Worker `rin-server` | Pages `_worker.js` + 辅助 Worker `rin-server-cron` | 无 |
+| 定时任务 | `*/20 * * * *`（0/20/40 分） | `5,25,45 * * * *`（错峰 5/25/45 分） | 已错峰，不会同分钟双跑 |
+| AI 摘要队列 | `rin-server-tasks`（consumer=`rin-server`） | `rin-server-pages-tasks`（consumer=`rin-server-cron`） | 队列与消费者完全隔离 |
+| D1 | `rin`（3fe87076） | `rin`（同一个库） | 有意共享：同一份内容、两个入口 |
+| S3 / 媒体 | `zbkblog` 桶 | 同桶同配置（部署时从 `rin-server` 继承） | 有意共享 |
+| Secrets | 原有 | 同名同步（JWT_SECRET 一致，登录态互通） | 无 |
+
+### 关键开关
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `PAGES_TASK_QUEUE_NAME` | `rin-server-pages-tasks` | Pages 轨道专属队列，避免抢原队列的 consumer |
+| `PAGES_CRON_SCHEDULE` | `5,25,45 * * * *` | Pages 轨道定时表达式，需与 Workers 版错峰 |
+| `SOURCE_WORKER_NAME` | `rin-server` | 继承 plain_text 变量的来源 Worker |
+| `IMPORT_VARS_FROM_WORKER` | `true` | 设为 `false` 则改用 Pages 侧自带默认值 |
+| `ENABLE_AI_BINDING` | `true`（cron Worker） | 给辅助 Worker 挂 `[ai]`，与原版 AI 能力对齐 |
+
+### 为什么必须继承变量
+
+原 Workers 版的 `CACHE_STORAGE_MODE=database`、`S3_BUCKET=zbkblog`、`S3_ENDPOINT=...` 都是线上真实生效值。
+若 Pages 侧留空（早期版本默认 `CACHE_STORAGE_MODE=s3` 且无桶名），缓存层会失效、媒体读不到，
+表现为"页面能开但后台功能异常"。部署脚本现在会先读 `rin-server` 的 `plain_text` 绑定再写 Pages 配置。
+
+### 验证清单
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://rin-pages.pages.dev/
+curl -s https://rin-pages.pages.dev/api/feed/timeline?page=1
+curl -s -o /dev/null -w "%{http_code}\n" -H "Accept: text/html" https://rin-pages.pages.dev/about
+```
+
+辅助 Worker 侧确认：
+
+```bash
+curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/rin-server-cron/settings" \
+  | python3 -c 'import json,sys;d=json.load(sys.stdin)["result"];print([b["type"] for b in d["bindings"]])'
+```
