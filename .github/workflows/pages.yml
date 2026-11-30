@@ -41,6 +41,16 @@ on:
         required: false
         default: 'rin-server'
         type: string
+      bind_pages_domain:
+        description: '给 Pages 项目绑定自定义域名（填 zbk.us.ci 之类，留空跳过）'
+        required: false
+        default: ''
+        type: string
+      bind_pages_project:
+        description: '要绑定域名的 Pages 项目名'
+        required: false
+        default: 'rin-pages'
+        type: string
       inspect:
         description: '仅打印账号拓扑（Workers / 队列消费者 / D1 / Pages 绑定），不做任何部署'
         required: false
@@ -415,3 +425,71 @@ jobs:
           done
           curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
           curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
+
+  bind-pages-domain:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_pages_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_pages_domain }}
+      PROJECT: ${{ github.event.inputs.bind_pages_project }}
+    steps:
+      - name: Bind Pages custom domain
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          PROJECT = (os.environ.get("PROJECT") or "rin-pages").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode("utf-8", "ignore")
+                  return {"success": False, "status": e.code, "errors": raw[:400]}
+
+          base = f"/accounts/{ACC}/pages/projects/{PROJECT}/domains"
+          cur = call(base)
+          print("existing:", [(d.get("name"), d.get("status")) for d in (cur.get("result") or [])] if cur.get("success") else cur)
+
+          names = [d.get("name") for d in (cur.get("result") or [])]
+          if DOMAIN not in names:
+              r = call(base, "POST", {"name": DOMAIN})
+              print("add:", r.get("success"), (r.get("result") or {}).get("status") if r.get("success") else r.get("errors"))
+              if not r.get("success"):
+                  raise SystemExit(1)
+          else:
+              print("already bound:", DOMAIN)
+
+          for i in range(20):
+              time.sleep(10)
+              d = call(f"{base}/{DOMAIN}")
+              res = d.get("result") or {}
+              st = res.get("status")
+              print(f"poll {i}: status={st} verification={json.dumps(res.get('verification_data') or {}, ensure_ascii=False)[:160]}")
+              if st in ("active", "pending") and i >= 2:
+                  break
+          PY
+
+      - name: Probe domain
+        run: |
+          sleep 20
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
+          curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
+          curl -s -o /dev/null -w "deep: %{http_code}\n" -H "Accept: text/html" --max-time 20 "https://$DOMAIN/about" || true
