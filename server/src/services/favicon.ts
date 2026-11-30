@@ -92,9 +92,11 @@ export function FaviconService(): Hono {
             return c.body(await profileAsync(c, 'favicon_body', () => response.arrayBuffer()));
         } catch (error) {
             if (error instanceof Error) {
-                c.status(500);
-                console.error("Error fetching favicon:", error);
-                return c.text(`Error fetching favicon: ${error.message}`);
+                // 存储未配置 / favicon 不存在都属于「没有图标」而不是服务端故障：
+                // 返回 404 让浏览器安静回退，别让每次访问都刷一条 500。
+                c.status(404);
+                console.warn("Favicon unavailable:", error.message);
+                return c.text("Favicon not found");
             }
         }
     });
@@ -119,9 +121,10 @@ export function FaviconService(): Hono {
             return c.text("Original favicon not found");
         } catch (error) {
             if (error instanceof Error) {
-                c.status(500);
-                console.error("Error fetching original favicon:", error);
-                return c.text(`Error fetching original favicon: ${error.message}`);
+                // 同上：没有原始图标是正常状态，不用 500 报故障
+                c.status(404);
+                console.warn("Original favicon unavailable:", error.message);
+                return c.text("Original favicon not found");
             }
         }
     });

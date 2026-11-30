@@ -1,0 +1,572 @@
+name: Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: '构建后直接部署到 Cloudflare Pages（需要 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID）'
+        required: false
+        default: false
+        type: boolean
+      server_obfuscate:
+        description: '服务端混淆强度'
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - light
+          - off
+      client_obfuscate:
+        description: '前端混淆强度（full 会明显增大首屏 JS）'
+        required: false
+        default: light
+        type: choice
+        options:
+          - light
+          - full
+          - off
+      with_cron:
+        description: '同时部署 cron/queue 辅助 Worker（定时任务与 AI 摘要队列需要）'
+        required: false
+        default: true
+        type: boolean
+      bind_worker_domain:
+        description: '给 Workers 版绑定自定义域名（填 zbk.us.ci 之类，留空跳过）'
+        required: false
+        default: ''
+        type: string
+      bind_worker_name:
+        description: '要绑定域名的 Worker 名'
+        required: false
+        default: 'rin-server'
+        type: string
+      bind_pages_domain:
+        description: '给 Pages 项目绑定自定义域名（填 zbk.us.ci 之类，留空跳过）'
+        required: false
+        default: ''
+        type: string
+      bind_pages_project:
+        description: '要绑定域名的 Pages 项目名'
+        required: false
+        default: 'rin-pages'
+        type: string
+      inspect:
+        description: '仅打印账号拓扑（Workers / 队列消费者 / D1 / Pages 绑定），不做任何部署'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    if: ${{ github.event.inputs.inspect == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Dump account topology (read-only)
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          BASE = f"https://api.cloudflare.com/client/v4/accounts/{ACC}"
+
+          def get(path):
+              rq = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + TOK})
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60)).get("result")
+              except urllib.error.HTTPError as e:
+                  return {"__error__": e.code}
+
+          print("ACCOUNT", ACC)
+          print("======== WORKERS ========")
+          scripts = get("/workers/scripts") or []
+          names = [s.get("id") for s in scripts] if isinstance(scripts, list) else []
+          for s in scripts if isinstance(scripts, list) else []:
+              print("worker:", s.get("id"), "modified:", s.get("modified_on"))
+          for n in names:
+              sch = get(f"/workers/scripts/{n}/schedules")
+              crons = [x.get("cron") for x in (sch.get("schedules") or [])] if isinstance(sch, dict) else sch
+              print(f"  [{n}] crons={crons}")
+
+          print("======== QUEUES ========")
+          for q in (get("/queues") or []):
+              cons = get(f"/queues/{q.get('queue_id')}/consumers")
+              detail = [{"script": c.get("script"), "type": c.get("type")} for c in cons] if isinstance(cons, list) else cons
+              print(f"queue {q.get('queue_name')} id={q.get('queue_id')} consumers={detail}")
+
+          print("======== D1 ========")
+          for d in (get("/d1/database") or []):
+              print("d1:", d.get("name"), d.get("uuid"))
+
+          print("======== R2 ========")
+          r2 = get("/r2/buckets")
+          if isinstance(r2, dict) and "buckets" in r2:
+              r2 = r2["buckets"]
+          for b in (r2 if isinstance(r2, list) else []):
+              print("r2:", b.get("name"))
+
+          print("======== KV ========")
+          for k in (get("/storage/kv/namespaces") or []):
+              if isinstance(k, dict):
+                  print("kv:", k.get("title"), k.get("id"))
+
+          print("======== PAGES rin-pages ========")
+          proj = get("/pages/projects/rin-pages")
+          if isinstance(proj, dict) and "deployment_configs" in proj:
+              cfg = (proj.get("deployment_configs") or {}).get("production") or {}
+              print("subdomain:", proj.get("subdomain"))
+              print("domains:", proj.get("domains"))
+              print("d1 bindings:", {k: (v or {}).get("id") for k, v in (cfg.get("d1_databases") or {}).items()})
+              print("r2 bindings:", {k: (v or {}).get("name") for k, v in (cfg.get("r2_buckets") or {}).items()})
+              print("queue producers:", {k: (v or {}).get("name") for k, v in (cfg.get("queue_producers") or {}).items()})
+              print("kv bindings:", {k: (v or {}).get("namespace_id") for k, v in (cfg.get("kv_namespaces") or {}).items()})
+              print("env var keys:", sorted((cfg.get("env_vars") or {}).keys()))
+              print("env var values:", {k: (v or {}).get("value") for k, v in (cfg.get("env_vars") or {}).items()})
+              print("secret keys:", sorted((cfg.get("secrets") or {}).keys()))
+          else:
+              print(str(proj)[:300])
+
+          print("======== ZONE LOOKUP (zbk.us.ci) ========")
+          ROOT = "https://api.cloudflare.com/client/v4"
+          def rget(path):
+              rq = urllib.request.Request(ROOT + path, headers={"Authorization": "Bearer " + TOK})
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60)).get("result")
+              except urllib.error.HTTPError as e:
+                  return {"__error__": e.code, "body": e.read()[:300].decode("utf-8", "ignore")}
+          zl = rget("/zones?name=zbk.us.ci")
+          if isinstance(zl, list):
+              for z in zl:
+                  print(" hit:", z.get("name"), z.get("id"), z.get("status"), "account:", (z.get("account") or {}).get("id"))
+              if not zl:
+                  print(" hit: none in this account")
+          else:
+              print(" lookup failed:", zl)
+
+          print("======== ZONES ========")
+          zones = get("/zones?per_page=50")
+          if isinstance(zones, list):
+              for zone in zones:
+                  print("zone:", zone.get("name"), zone.get("id"), zone.get("status"))
+          else:
+              print("zones: n/a", zones)
+
+          print("======== WORKERS.DEV ========")
+          print("subdomain:", get("/workers/subdomain"))
+
+          print("======== WORKER DOMAINS ========")
+          print(json.dumps(get("/workers/domains"), ensure_ascii=False)[:2000])
+
+          print("======== CRON WORKER AI ========")
+          for n in ("rin-server", "rin-server-cron"):
+              st2 = get(f"/workers/scripts/{n}/settings")
+              if isinstance(st2, dict) and "bindings" in st2:
+                  types = sorted({b.get("type") for b in st2.get("bindings") or []})
+                  print(n, "binding types:", types)
+              else:
+                  print(n, "settings:", str(st2)[:200])
+
+          print("======== SCRIPT BINDINGS ========")
+          for n in names:
+              if n in ("", None):
+                  continue
+              st = get(f"/workers/scripts/{n}/settings")
+              if isinstance(st, dict) and "bindings" in st:
+                  out = []
+                  for b in st["bindings"]:
+                      if b.get("type") == "plain_text":
+                          val = b.get("text") or ""
+                          out.append(("plain_text", b.get("name"), val[:80] if val else "(empty)"))
+                      else:
+                          out.append((b.get("type"), b.get("name"),
+                                      b.get("namespace_id") or b.get("id") or b.get("bucket_name") or b.get("queue_name") or ""))
+                  print(f"[{n}] compat={st.get('compatibility_date')}")
+                  for o in out:
+                      if isinstance(o, tuple) and o[0] == "plain_text":
+                          print(f"    PLAIN {o[1]} = {o[2]}")
+                      else:
+                          print("   ", o)
+                  print("   cron triggers:", st.get("cron_triggers") or "n/a")
+          PY
+
+  build-pages:
+    if: ${{ github.event.inputs.inspect != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.13
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build client
+        run: bun run build:client
+
+      - name: Setup Wrangler (dry-run config)
+        uses: ./.github/actions/setup-wrangler
+        with:
+          mode: 'dry-run'
+
+      - name: Build server bundle
+        run: |
+          mkdir -p ./dist/server
+          bunx wrangler deploy --dry-run --outdir=dist/server
+
+      - name: Assemble + obfuscate Pages bundle
+        env:
+          SERVER_OBFUSCATE: ${{ github.event.inputs.server_obfuscate || 'full' }}
+          CLIENT_OBFUSCATE: ${{ github.event.inputs.client_obfuscate || 'light' }}
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID || '00000000-0000-0000-0000-000000000000' }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          PAGES_TASK_QUEUE_NAME: ${{ vars.PAGES_TASK_QUEUE_NAME || 'rin-server-pages-tasks' }}
+        run: |
+          bun scripts/deploy-pages.ts --no-deploy --skip-build \
+            --server-obfuscate="$SERVER_OBFUSCATE" \
+            --client-obfuscate="$CLIENT_OBFUSCATE"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: |
+            ./dist/pages
+            ./wrangler.pages.toml
+            ./wrangler.cron.toml
+            ./scripts/deploy-pages.ts
+          retention-days: 7
+
+  deploy-pages:
+    needs: build-pages
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      PAGES_PROJECT_NAME: ${{ vars.PAGES_PROJECT_NAME || 'rin-pages' }}
+      CRON_WORKER_NAME: ${{ vars.CRON_WORKER_NAME || 'rin-server-cron' }}
+      D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+      R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+      # 双轨隔离：Pages 轨道用独立队列，原 Workers 版继续独占 rin-server-tasks 的消费者
+      PAGES_TASK_QUEUE_NAME: ${{ vars.PAGES_TASK_QUEUE_NAME || 'rin-server-pages-tasks' }}
+      # 错开原 Workers 版的 */20，避免同一分钟双跑定时任务
+      PAGES_CRON_SCHEDULE: ${{ vars.PAGES_CRON_SCHEDULE || '5,25,45 * * * *' }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      RIN_GITHUB_CLIENT_ID: ${{ secrets.RIN_GITHUB_CLIENT_ID }}
+      RIN_GITHUB_CLIENT_SECRET: ${{ secrets.RIN_GITHUB_CLIENT_SECRET }}
+      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.13
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Download Pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: ./pages-bundle
+
+      - name: Generate wrangler configs for this account
+        run: |
+          bun scripts/deploy-pages.ts --config-only
+          mkdir -p dist
+          cp -r ./pages-bundle/dist/pages ./dist/pages
+
+      - name: Ensure Pages task queue exists
+        run: |
+          # 独立队列：不存在则创建（已存在时报错可忽略），保证 producer 声明不会因队列缺失失败
+          bunx wrangler queues create "$PAGES_TASK_QUEUE_NAME" || true
+
+      - name: Ensure Pages project exists
+        run: bunx wrangler pages project create "$PAGES_PROJECT_NAME" --production-branch main || true
+
+      - name: Deploy Pages
+        run: |
+          # Wrangler Pages 不支持 --config 自定义路径，必须落到当前目录的 wrangler.toml
+          cp wrangler.pages.toml wrangler.toml
+          bunx wrangler pages deploy --project-name "$PAGES_PROJECT_NAME" --branch main
+
+      - name: Sync secrets (Pages)
+        run: |
+          python3 - <<'PY'
+          import json, os
+          keys = ["JWT_SECRET","ADMIN_USERNAME","ADMIN_PASSWORD","RIN_GITHUB_CLIENT_ID",
+                  "RIN_GITHUB_CLIENT_SECRET","S3_ACCESS_KEY_ID","S3_SECRET_ACCESS_KEY"]
+          data = {k: os.environ[k] for k in keys if os.environ.get(k)}
+          json.dump(data, open(".pages-secrets.json", "w"))
+          print(f"collected {len(data)} secrets")
+          PY
+          if [ "$(python3 -c 'import json;print(len(json.load(open(".pages-secrets.json"))))')" != "0" ]; then
+            bunx wrangler pages secret bulk .pages-secrets.json --project-name "$PAGES_PROJECT_NAME"
+          fi
+
+      - name: Deploy cron/queue worker
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        # 队列已有消费者时，上一步生成的 wrangler.cron.toml 只保留 producer，
+        # 因此这里不再需要 continue-on-error：部署失败就应当暴露出来。
+        run: bunx wrangler deploy --config wrangler.cron.toml
+
+      - name: Verify cron triggers
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        run: |
+          # Pages 不支持 Cron Triggers，定时任务全在辅助 Worker 上，必须回读确认
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$CRON_WORKER_NAME/schedules" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("result") or {}; print("crons:", [s.get("cron") for s in (r.get("schedules") or [])])'
+
+      - name: Sync secrets (cron worker)
+        if: ${{ github.event.inputs.with_cron == 'true' }}
+        run: |
+          if [ "$(python3 -c 'import json;print(len(json.load(open(".pages-secrets.json"))))')" != "0" ]; then
+            bunx wrangler secret bulk .pages-secrets.json --config wrangler.cron.toml
+          fi
+
+  bind-domain:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_worker_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_worker_domain }}
+      WORKER: ${{ github.event.inputs.bind_worker_name }}
+    steps:
+      - name: Bind Workers custom domain
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          WORKER = (os.environ.get("WORKER") or "rin-server").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  return {"success": False, "status": e.code,
+                          "errors": [json.loads(e.read().decode("utf-8", "ignore") or "{}")]}
+
+          zones = call(f"/zones?name={DOMAIN}").get("result") or []
+          if not zones:
+              print(f"❌ 账号内找不到 zone: {DOMAIN}（该域名可能不在本账号托管）")
+              raise SystemExit(1)
+          zone = zones[0]
+          zone_id = zone["id"]
+          print(f"zone: {zone['name']} ({zone_id}) status={zone.get('status')}")
+
+          existing = call(f"/accounts/{ACC}/workers/domains").get("result") or []
+          hit = [d for d in existing if d.get("hostname") == DOMAIN]
+          if hit:
+              d = hit[0]
+              print(f"已存在绑定: {DOMAIN} -> {d.get('service')} ({d.get('environment')})")
+              if d.get("service") != WORKER:
+                  r = call(f"/accounts/{ACC}/workers/domains/{d['id']}", "PUT",
+                           {"zone_id": zone_id, "hostname": DOMAIN, "service": WORKER, "environment": "production"})
+                  print("改绑:", r.get("success"), r.get("errors"))
+          else:
+              r = call(f"/accounts/{ACC}/workers/domains", "POST",
+                       {"zone_id": zone_id, "hostname": DOMAIN, "service": WORKER, "environment": "production"})
+              print("绑定:", r.get("success"), r.get("errors") or "")
+              if not r.get("success"):
+                  raise SystemExit(1)
+
+          for i in range(10):
+              time.sleep(6)
+              cur = call(f"/accounts/{ACC}/workers/domains").get("result") or []
+              d = [x for x in cur if x.get("hostname") == DOMAIN]
+              if d:
+                  d = d[0]
+                  print(f"回读: hostname={d.get('hostname')} service={d.get('service')} "
+                        f"cert={d.get('certificate_status') or d.get('cert_status')}")
+                  break
+          PY
+
+      - name: Probe domain
+        run: |
+          sleep 20
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
+          curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
+
+  bind-pages-domain:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_pages_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_pages_domain }}
+      PROJECT: ${{ github.event.inputs.bind_pages_project }}
+    steps:
+      - name: Bind Pages custom domain
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          PROJECT = (os.environ.get("PROJECT") or "rin-pages").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode("utf-8", "ignore")
+                  return {"success": False, "status": e.code, "errors": raw[:400]}
+
+          base = f"/accounts/{ACC}/pages/projects/{PROJECT}/domains"
+          cur = call(base)
+          print("existing:", [(d.get("name"), d.get("status")) for d in (cur.get("result") or [])] if cur.get("success") else cur)
+
+          names = [d.get("name") for d in (cur.get("result") or [])]
+          if DOMAIN not in names:
+              r = call(base, "POST", {"name": DOMAIN})
+              print("add:", r.get("success"), (r.get("result") or {}).get("status") if r.get("success") else r.get("errors"))
+              if not r.get("success"):
+                  raise SystemExit(1)
+          else:
+              print("already bound:", DOMAIN)
+
+          for i in range(20):
+              time.sleep(10)
+              d = call(f"{base}/{DOMAIN}")
+              res = d.get("result") or {}
+              st = res.get("status")
+              print(f"poll {i}: status={st} verification={json.dumps(res.get('verification_data') or {}, ensure_ascii=False)[:160]}")
+              if st in ("active", "pending") and i >= 2:
+                  break
+          PY
+
+      - name: Probe domain
+        run: |
+          sleep 20
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "timeline: %{http_code} %{content_type}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
+          curl -s -o /dev/null -w "favicon: %{http_code}\n" --max-time 20 "https://$DOMAIN/favicon.ico" || true
+          curl -s -o /dev/null -w "deep: %{http_code}\n" -H "Accept: text/html" --max-time 20 "https://$DOMAIN/about" || true
+
+  fix-pages-cname:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bind_pages_domain != '' }}
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DOMAIN: ${{ github.event.inputs.bind_pages_domain }}
+      PROJECT: ${{ github.event.inputs.bind_pages_project }}
+    steps:
+      - name: Ensure CNAME -> pages.dev
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time
+
+          TOK = os.environ["CLOUDFLARE_API_TOKEN"]
+          ACC = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          DOMAIN = os.environ["DOMAIN"].strip()
+          PROJECT = (os.environ.get("PROJECT") or "rin-pages").strip()
+          ROOT = "https://api.cloudflare.com/client/v4"
+
+          def call(path, method="GET", body=None):
+              rq = urllib.request.Request(
+                  ROOT + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"},
+              )
+              try:
+                  return json.load(urllib.request.urlopen(rq, timeout=60))
+              except urllib.error.HTTPError as e:
+                  return {"success": False, "status": e.code,
+                          "errors": e.read().decode("utf-8", "ignore")[:400]}
+
+          pj = call(f"/accounts/{ACC}/pages/projects/{PROJECT}")
+          target = (pj.get("result") or {}).get("subdomain") or f"{PROJECT}.pages.dev"
+          print("pages target:", target)
+
+          zones = call(f"/zones?name={DOMAIN}").get("result") or []
+          if not zones:
+              print("no zone in account:", DOMAIN)
+              raise SystemExit(1)
+          zid = zones[0]["id"]
+          print("zone:", DOMAIN, zid)
+
+          recs = call(f"/zones/{zid}/dns_records?per_page=100").get("result") or []
+          print("dns now:", [(r["type"], r["name"], r.get("content")) for r in recs][:8])
+
+          hit = [r for r in recs if r["name"] == DOMAIN and r["type"] == "CNAME"]
+          body = {"type": "CNAME", "name": DOMAIN, "content": target, "proxied": True, "ttl": 1}
+          if hit:
+              r = call(f"/zones/{zid}/dns_records/{hit[0]['id']}", "PUT", body)
+              print("update cname:", r.get("success"), r.get("errors") or "")
+          else:
+              r = call(f"/zones/{zid}/dns_records", "POST", body)
+              print("create cname:", r.get("success"), r.get("errors") or "")
+              if not r.get("success"):
+                  raise SystemExit(1)
+
+          for i in range(15):
+              time.sleep(10)
+              d = call(f"/accounts/{ACC}/pages/projects/{PROJECT}/domains/{DOMAIN}").get("result") or {}
+              st = d.get("status")
+              print(f"poll {i}: {st} {json.dumps(d.get('verification_data') or {}, ensure_ascii=False)[:150]}")
+              if st == "active":
+                  break
+          PY
+
+      - name: Probe
+        run: |
+          sleep 15
+          for i in 1 2 3 4 5 6 7 8; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$DOMAIN/" || echo 000)
+            echo "try $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          curl -s -o /dev/null -w "api: %{http_code}\n" --max-time 20 "https://$DOMAIN/api/feed/timeline?page=1" || true
