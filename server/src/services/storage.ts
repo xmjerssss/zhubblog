@@ -211,6 +211,71 @@ function buildBlobCacheKey(url: string): Request {
     return new Request(target.toString(), { method: "GET" });
 }
 
+/** 只解析单段 bytes=a-b / bytes=a-；多段或末尾负数区间交给回源处理。 */
+function parseSingleRange(header: string | null | undefined): { start: number; end: number | null } | null {
+    if (!header) return null;
+    const matched = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+    if (!matched) return null;
+    const [, rawStart, rawEnd] = matched;
+    if (!rawStart) return null;
+    const start = Number(rawStart);
+    if (!Number.isFinite(start) || start < 0) return null;
+    if (!rawEnd) return { start, end: null };
+    const end = Number(rawEnd);
+    if (!Number.isFinite(end) || end < start) return null;
+    return { start, end };
+}
+
+function isImageMime(mime: string | null | undefined): boolean {
+    return !!mime && mime.toLowerCase().startsWith("image/");
+}
+
+/** HEAD 与 GET 共用同一套解析，只是把 body 去掉。 */
+function toHeadResponse(response: Response): Response {
+    return new Response(null, { status: response.status, headers: new Headers(response.headers) });
+}
+
+/**
+ * 图片 Range 请求直接从完整边缘缓存切片。
+ * 只对图片生效：视频切片会整段读进内存，得不偿失。
+ */
+async function sliceCachedImage(
+    cached: Response,
+    range: { start: number; end: number | null },
+): Promise<Response | null> {
+    let buffer: ArrayBuffer;
+    try {
+        buffer = await cached.clone().arrayBuffer();
+    } catch {
+        return null;
+    }
+    const total = buffer.byteLength;
+    if (total === 0) return null;
+    const start = Math.min(range.start, total - 1);
+    const end = range.end === null ? total - 1 : Math.min(range.end, total - 1);
+    if (end < start) return null;
+    const slice = buffer.slice(start, end + 1);
+    const headers = new Headers(cached.headers);
+    headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
+    headers.set("Content-Length", String(slice.byteLength));
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("X-Edge-Cache", "HIT");
+    return new Response(slice, { status: 206, headers });
+}
+
+/**
+ * 存储版本号：由存储行 id + updatedAt 派生。
+ *
+ * 302 直连会把目标域名长缓存住，换桶 / 换公开域名后旧缓存必须能自然失效，
+ * 所以把版本号塞进 URL query（对象存储会忽略未知 query），
+ * 后台一改存储配置 updatedAt 就变，旧缓存自动作废。
+ */
+function storageRevision(storage: { id?: number | null; updatedAt?: unknown }): string {
+    const raw = storage.updatedAt;
+    const stamp = raw instanceof Date ? raw.getTime() : typeof raw === "number" ? raw : 0;
+    return `${storage.id ?? 0}-${stamp.toString(36)}`;
+}
+
 function matchesIfNoneMatch(ifNoneMatch: string | null | undefined, etag: string | null): boolean {
     if (!ifNoneMatch || !etag) return false;
     return ifNoneMatch
@@ -250,14 +315,18 @@ function storeInEdgeCache(c: AppContext, cache: EdgeCache, cacheKey: Request, re
  * 等对象补回来（例如重新上传同一张图）时，用户刷新看到的还是那张破图，
  * 会误判成「修了也没用」。
  */
-function blobNotFound(c: AppContext) {
-    return c.text("Not found", 404, { "Cache-Control": "no-store" });
+function blobNotFound(c: AppContext, isHead = false) {
+    const headers = { "Cache-Control": "no-store" };
+    return isHead ? new Response(null, { status: 404, headers }) : c.text("Not found", 404, headers);
 }
 
 export function BlobService(): Hono {
     const app = new Hono();
 
-    app.get("/*", async (c: AppContext) => {
+    // HEAD 与 GET 共用一条读路径：命中边缘缓存时 HEAD 完全不需要回源，
+    // 各类探活 / 预检 / 代理探测不会再把请求打到对象存储上。
+    app.on(["GET", "HEAD"], "/*", async (c: AppContext) => {
+        const isHead = c.req.method === "HEAD";
         const env = c.get("env");
         const db = c.get("db");
         const rawKey = c.req.path.replace(/^\/blob\/?/, "");
@@ -273,9 +342,11 @@ export function BlobService(): Hono {
             return c.text("Invalid blob key", 400);
         }
 
-        // 视频拖动进度条走 Range，不能缓存分片响应（Cache API 不支持 206）。
-        const range = c.req.header("Range");
-        const cache = range ? null : getEdgeCache();
+        // 视频拖动进度条走 Range，分片响应不进缓存（Cache API 不支持 206）；
+        // 但图片的 Range 可以先用完整缓存切一刀，避免回源。
+        const range = c.req.header("Range") || null;
+        const byteRange = parseSingleRange(range);
+        const cache = getEdgeCache();
         const cacheKey = cache ? buildBlobCacheKey(c.req.url) : null;
 
         if (cache && cacheKey) {
@@ -285,9 +356,17 @@ export function BlobService(): Hono {
                     if (matchesIfNoneMatch(c.req.header("If-None-Match"), cached.headers.get("ETag"))) {
                         return toNotModified(cached);
                     }
-                    const headers = new Headers(cached.headers);
-                    headers.set("X-Edge-Cache", "HIT");
-                    return new Response(cached.body, { status: cached.status, headers });
+                    if (range && byteRange && isImageMime(cached.headers.get("Content-Type"))) {
+                        const sliced = await sliceCachedImage(cached, byteRange);
+                        if (sliced) return isHead ? toHeadResponse(sliced) : sliced;
+                    }
+                    // 非图片的 Range 请求（视频）必须回源，缓存里没有分片。
+                    if (!range) {
+                        const headers = new Headers(cached.headers);
+                        headers.set("X-Edge-Cache", "HIT");
+                        if (isHead) return new Response(null, { status: cached.status, headers });
+                        return new Response(cached.body, { status: cached.status, headers });
+                    }
                 }
             } catch (error) {
                 console.warn("[Blob] 读取边缘缓存失败", error);
@@ -297,7 +376,7 @@ export function BlobService(): Hono {
         try {
             const sources = await profileAsync(c, "blob_resolve", () => resolveFileSources(db, env, key));
             if (sources.length === 0) {
-                return blobNotFound(c);
+                return blobNotFound(c, isHead);
             }
 
             let redirectResponse: Response | null = null;
@@ -311,9 +390,13 @@ export function BlobService(): Hono {
                         .split("/")
                         .map(encodeURIComponent)
                         .join("/")}`;
+                    // 带存储版本号：同一版本内可以放心长缓存，换桶 / 换域名后版本号变化，
+                    // 浏览器与中间层会自然回源，不会出现"换了桶还显示旧图/404"。
+                    const revision = storageRevision(storage);
+                    const location = `${target}${target.includes("?") ? "&" : "?"}b=${revision}`;
                     const redirect = new Response(null, {
                         status: 302,
-                        headers: { Location: target, "Cache-Control": "public, max-age=300" },
+                        headers: { Location: location, "Cache-Control": "public, max-age=86400" },
                     });
                     // 首选位置就是配置了公开域名的存储：按原策略直接跳转，避免多一次回源。
                     if (index === 0) return redirect;
@@ -361,14 +444,15 @@ export function BlobService(): Hono {
                     storeInEdgeCache(c, cache, cacheKey, response);
                     const headers = new Headers(response.headers);
                     headers.set("X-Edge-Cache", "MISS");
+                    if (isHead) return new Response(null, { status: 200, headers });
                     return new Response(response.body, { status: 200, headers });
                 }
 
-                return response;
+                return isHead ? toHeadResponse(response) : response;
             }
 
             if (redirectResponse) return redirectResponse;
-            return blobNotFound(c);
+            return blobNotFound(c, isHead);
         } catch (error) {
             console.error("Blob fetch failed:", error);
             return c.text("Blob fetch failed", 500);
