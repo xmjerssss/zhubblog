@@ -270,10 +270,17 @@ async function sliceCachedImage(
  * 所以把版本号塞进 URL query（对象存储会忽略未知 query），
  * 后台一改存储配置 updatedAt 就变，旧缓存自动作废。
  */
-function storageRevision(storage: { id?: number | null; updatedAt?: unknown }): string {
+function storageRevision(storage: { id?: number | null; updatedAt?: unknown; publicUrl?: string | null }): string {
     const raw = storage.updatedAt;
     const stamp = raw instanceof Date ? raw.getTime() : typeof raw === "number" ? raw : 0;
-    return `${storage.id ?? 0}-${stamp.toString(36)}`;
+    // updated_at 在 D1 里是秒级精度，同一秒内连续改配置不能靠它区分；
+    // 把公开域名一起哈希进版本号，换域名/换桶一定换版本。
+    const seed = `${storage.id ?? 0}|${storage.publicUrl ?? ""}|${stamp}`;
+    let hash = 0;
+    for (let index = 0; index < seed.length; index += 1) {
+        hash = (Math.imul(hash, 31) + seed.charCodeAt(index)) | 0;
+    }
+    return `${storage.id ?? 0}-${(hash >>> 0).toString(36)}`;
 }
 
 function matchesIfNoneMatch(ifNoneMatch: string | null | undefined, etag: string | null): boolean {
