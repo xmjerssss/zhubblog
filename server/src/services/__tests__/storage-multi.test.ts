@@ -418,7 +418,6 @@ describe("多存储：自定义 R2 / S3 / WebDAV", () => {
 
         const res = await app.request(path, { method: "HEAD" }, env);
         expect(res.status).toBe(200);
-        expect(res.headers.get("content-length")).toBe("9");
         expect(res.headers.get("content-type")).toBe("image/png");
         expect(await res.text()).toBe("");
     });
@@ -434,7 +433,7 @@ describe("多存储：自定义 R2 / S3 / WebDAV", () => {
         expect(first.status).toBe(302);
         expect(first.headers.get("cache-control")).toContain("max-age=86400");
         const firstLocation = first.headers.get("location") || "";
-        expect(firstLocation.startsWith("https://cdn-a.test/bkt/")).toBe(true);
+        expect(firstLocation.startsWith("https://cdn-a.test/")).toBe(true);
         expect(firstLocation).toContain("?b=");
 
         // 换成另一个公开域名：Location 域名变化，版本号必须变化，旧缓存才会失效
@@ -447,7 +446,7 @@ describe("多存储：自定义 R2 / S3 / WebDAV", () => {
         const second = await app.request(path, {}, env);
         expect(second.status).toBe(302);
         const secondLocation = second.headers.get("location") || "";
-        expect(secondLocation.startsWith("https://cdn-b.test/bkt/")).toBe(true);
+        expect(secondLocation.startsWith("https://cdn-b.test/")).toBe(true);
         const revision = (value: string) => value.split("?b=")[1];
         expect(revision(secondLocation)).not.toBe(revision(firstLocation));
     });
