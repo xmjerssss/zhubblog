@@ -409,4 +409,45 @@ describe("多存储：自定义 R2 / S3 / WebDAV", () => {
         expect(res.headers.get("content-disposition")).toContain("attachment");
         expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     });
+    it("HEAD 请求与 GET 共用读路径：返回长度但不返回正文", async () => {
+        makeEnv();
+        const app = buildApp();
+        await addStorage(app, s3Config("a"));
+        const url = await upload(app, "head-body", "a.png");
+        const path = new URL(url).pathname.replace("/api", "");
+
+        const res = await app.request(path, { method: "HEAD" }, env);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("image/png");
+        expect(await res.text()).toBe("");
+    });
+
+    it("直连存储的 302 带存储版本号，换域名后版本号随之变化", async () => {
+        makeEnv();
+        const app = buildApp();
+        const a = await addStorage(app, s3Config("a", { publicUrl: "https://cdn-a.test", redirect: 1 }));
+        const url = await upload(app, "redirect-me", "a.png");
+        const path = new URL(url).pathname.replace("/api", "");
+
+        const first = await app.request(path, {}, env);
+        expect(first.status).toBe(302);
+        expect(first.headers.get("cache-control")).toContain("max-age=86400");
+        const firstLocation = first.headers.get("location") || "";
+        expect(firstLocation.startsWith("https://cdn-a.test/")).toBe(true);
+        expect(firstLocation).toContain("?b=");
+
+        // 换成另一个公开域名：Location 域名变化，版本号必须变化，旧缓存才会失效
+        await app.request(`/storages/${a.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ publicUrl: "https://cdn-b.test" }),
+        }, env);
+
+        const second = await app.request(path, {}, env);
+        expect(second.status).toBe(302);
+        const secondLocation = second.headers.get("location") || "";
+        expect(secondLocation.startsWith("https://cdn-b.test/")).toBe(true);
+        const revision = (value: string) => value.split("?b=")[1];
+        expect(revision(secondLocation)).not.toBe(revision(firstLocation));
+    });
 });
